@@ -1,0 +1,15 @@
+# Dependencies & build outputs
+node_modules/
+dist/
+target/
+.pnpm-store/
+
+# Local vault runtime state
+.loreweft/
+
+# OS & editor files
+.DS_Store
+Thumbs.db
+*.swp
+.env
+.env.local

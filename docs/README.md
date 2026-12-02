@@ -1,41 +1,35 @@
-# Loreweft — Offline First Knowledge App
+# Loreweft — Offline-First Personal Knowledge Workspace
 
-**Working product name:** Loreweft  
-**Status:** Product concept  
-**Category:** Personal notes and knowledge workspace
+**Status:** Architecture & Specification Complete — Ready for Phase 0 (`M0`) Bootstrap  
+**Stack:** Tauri v2 (Rust Core + React/TypeScript UI) · Loro CRDT · SQLite + FTS5 · Self-Hostable E2EE Sync Server  
+**Targets:** Linux, macOS, Windows, Android, iOS
 
-## What we are building
+---
 
-A feature-rich personal note-taking and knowledge app combining the strengths of Obsidian and AFFiNE Pro. It is **offline-first, local-first, cross-platform, and syncs the same personal workspace across platforms**.
+## What is Loreweft?
 
-Users can create, edit, search, link, organize, and visually explore their notes without internet access. Each device keeps a complete, usable local copy. When devices reconnect, changes sync across desktop, mobile, and other supported platforms.
+**Loreweft** is an offline-first, local-first personal knowledge workspace that fuses **Obsidian's portable Markdown vault and knowledge graph** with **AFFiNE's rich block editor, infinite spatial canvas, and structured collections** — backed by a native Rust core and optional, zero-knowledge end-to-end encrypted (E2EE) sync.
 
-**Short product statement:** A personal knowledge workspace that works offline everywhere and keeps notes in sync across devices.
+Every device holds a complete, durable local copy of the vault. Notes remain readable `.md` files on disk, while a native Rust CRDT engine (`Loro`) and rebuildable `SQLite + FTS5` index power instant search, live canvas note references, structured table/board views, version history, and conflict-free cross-device sync.
 
-## Product inspiration
+---
 
-- **Obsidian:** portable local notes; Markdown and files; wikilinks, backlinks, tags, properties, graph, canvas, daily notes, and extensibility.
-- **AFFiNE Pro:** rich block-based pages; page and infinite-canvas ways of working with content; structured collections and views; a complete workspace experience.
-- **Our defining requirement:** local work remains complete and dependable offline, with cross-platform sync layered on top.
+## Non-Negotiable Engineering Principles
 
-This is an original product direction, not a commitment to copy either app feature-for-feature.
+1. **Local is complete:** Full editing, search, linking, canvas, and collection workflows work offline with zero account required.
+2. **Portable user-owned files:** Notes live as standard `.md` files with YAML frontmatter; attachments are ordinary files; canvases use **JSON Canvas 1.0** with stable ID extensions.
+3. **Single source of truth across views:** A note can be edited in Page Mode, Source Mode, a Table/Board Collection, or embedded on an Infinite Canvas without duplicating content.
+4. **Zero-knowledge E2EE sync:** Optional self-hostable (or hosted) sync server stores only `XChaCha20-Poly1305` ciphertext and BLAKE3-verified chunks.
+5. **Never silently lose work:** Atomic disk writes, CRDT merging, recoverable conflict copies, Loro version history, and standalone vault backups.
 
-## Non-negotiable principles
+---
 
-1. Core note, search, link, organization, and canvas workflows work offline.
-2. Each device has a durable, usable copy of the personal workspace.
-3. The same workspace is available across desktop and mobile platforms; supported platforms and feature parity will be defined during product planning.
-4. Sync resumes after interruptions and communicates status clearly.
-5. Concurrent edits remain recoverable; sync never silently discards work.
-6. Notes, attachments, links, properties, and canvases have documented export and backup paths.
-7. Personal workflows and cross-device reliability come before team collaboration.
+## Documentation Index
 
-## Initial product shape
-
-- Markdown-friendly notes, rich blocks, folders, tags, and typed properties.
-- Wikilinks, backlinks, search, graph, daily notes, templates, and quick capture.
-- Infinite canvas that places and connects notes, text, and attachments.
-- Collections with table, list, and board views over existing notes.
-- Cross-platform sync with visible status, version history, and conflict recovery.
-
-Project documents are kept together in this `docs` folder: [product brief](PRODUCT_BRIEF.md), [product spec](PRODUCT_SPEC.md), and [roadmap](ROADMAP.md).
+| Document | Purpose |
+|---|---|
+| [ARCHITECTURE.md](ARCHITECTURE.md) | System topology, monorepo layout, hybrid Markdown/SQLite/Loro storage spec, SQLite schema, E2EE sync protocol, and performance budgets. |
+| [PRODUCT_SPEC.md](PRODUCT_SPEC.md) | Concrete feature & UX implementation spec (Dual-mode editor, knowledge graph, infinite canvas, collections, sync UX, mobile parity). |
+| [ROADMAP.md](ROADMAP.md) | Milestone-driven engineering plan (`M0`–`M12`) with crate/package scopes, deliverables, and exit criteria. |
+| [PRODUCT_BRIEF.md](PRODUCT_BRIEF.md) | Product positioning and Obsidian vs. AFFiNE differentiation matrix. |
+| [NAME_MEANING.md](NAME_MEANING.md) | Origin and meaning of the name *Loreweft*. |
