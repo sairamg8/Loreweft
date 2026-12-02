@@ -1,0 +1,312 @@
+import { useEffect, useRef, useState } from "react";
+import type { Editor } from "@tiptap/react";
+import {
+  Calendar,
+  CheckSquare,
+  Code2,
+  Heading1,
+  Heading2,
+  Heading3,
+  Lightbulb,
+  Link2,
+  List,
+  ListOrdered,
+  Minus,
+  Quote,
+  Table,
+  Type,
+} from "lucide-react";
+
+export interface SlashCommandItem {
+  id: string;
+  label: string;
+  desc: string;
+  group: "Basic" | "Structured" | "Knowledge";
+  keywords: string[];
+  icon: typeof Type;
+  run: (editor: Editor, onOpenWikilink: () => void) => void;
+}
+
+export const SLASH_COMMANDS: SlashCommandItem[] = [
+  {
+    id: "text",
+    label: "Text",
+    desc: "Plain paragraph block",
+    group: "Basic",
+    keywords: ["p", "paragraph", "text"],
+    icon: Type,
+    run: (e) => e.chain().focus().setParagraph().run(),
+  },
+  {
+    id: "h1",
+    label: "Heading 1",
+    desc: "Large section title",
+    group: "Basic",
+    keywords: ["h1", "heading", "title", "#"],
+    icon: Heading1,
+    run: (e) => e.chain().focus().toggleHeading({ level: 1 }).run(),
+  },
+  {
+    id: "h2",
+    label: "Heading 2",
+    desc: "Medium section heading",
+    group: "Basic",
+    keywords: ["h2", "heading", "subtitle", "##"],
+    icon: Heading2,
+    run: (e) => e.chain().focus().toggleHeading({ level: 2 }).run(),
+  },
+  {
+    id: "h3",
+    label: "Heading 3",
+    desc: "Small subsection heading",
+    group: "Basic",
+    keywords: ["h3", "heading", "###"],
+    icon: Heading3,
+    run: (e) => e.chain().focus().toggleHeading({ level: 3 }).run(),
+  },
+  {
+    id: "todo",
+    label: "To-do List",
+    desc: "Track tasks with checkboxes",
+    group: "Basic",
+    keywords: ["todo", "task", "checkbox", "check", "[]"],
+    icon: CheckSquare,
+    run: (e) => e.chain().focus().toggleTaskList().run(),
+  },
+  {
+    id: "bullet",
+    label: "Bulleted List",
+    desc: "Simple unordered list",
+    group: "Basic",
+    keywords: ["bullet", "list", "ul", "-"],
+    icon: List,
+    run: (e) => e.chain().focus().toggleBulletList().run(),
+  },
+  {
+    id: "ordered",
+    label: "Numbered List",
+    desc: "Ordered step-by-step list",
+    group: "Basic",
+    keywords: ["number", "ordered", "ol", "1."],
+    icon: ListOrdered,
+    run: (e) => e.chain().focus().toggleOrderedList().run(),
+  },
+  {
+    id: "callout",
+    label: "Callout",
+    desc: "Highlighted tip or note box",
+    group: "Basic",
+    keywords: ["callout", "tip", "info", "box", "note"],
+    icon: Lightbulb,
+    run: (e) =>
+      e
+        .chain()
+        .focus()
+        .insertContent({
+          type: "callout",
+          attrs: { kind: "tip" },
+          content: [{ type: "paragraph", content: [{ type: "text", text: "Key insight..." }] }],
+        })
+        .run(),
+  },
+  {
+    id: "quote",
+    label: "Quote",
+    desc: "Capture a quotation",
+    group: "Basic",
+    keywords: ["quote", "blockquote", ">"],
+    icon: Quote,
+    run: (e) => e.chain().focus().toggleBlockquote().run(),
+  },
+  {
+    id: "divider",
+    label: "Divider",
+    desc: "Visual horizontal separator",
+    group: "Basic",
+    keywords: ["divider", "hr", "line", "---"],
+    icon: Minus,
+    run: (e) => e.chain().focus().setHorizontalRule().run(),
+  },
+  {
+    id: "code",
+    label: "Code Block",
+    desc: "Monospace code snippet",
+    group: "Structured",
+    keywords: ["code", "snippet", "```"],
+    icon: Code2,
+    run: (e) => e.chain().focus().toggleCodeBlock().run(),
+  },
+  {
+    id: "table",
+    label: "Table",
+    desc: "Insert 3×3 editable table",
+    group: "Structured",
+    keywords: ["table", "grid", "database"],
+    icon: Table,
+    run: (e) => e.chain().focus().insertTable({ rows: 3, cols: 3, withHeaderRow: true }).run(),
+  },
+  {
+    id: "date",
+    label: "Today's Date",
+    desc: "Insert ISO date stamp",
+    group: "Structured",
+    keywords: ["date", "today", "time"],
+    icon: Calendar,
+    run: (e) => e.chain().focus().insertContent(new Date().toISOString().slice(0, 10)).run(),
+  },
+  {
+    id: "wikilink",
+    label: "Link to Note",
+    desc: "Insert [[Wikilink]] to vault note",
+    group: "Knowledge",
+    keywords: ["link", "wikilink", "note", "[["],
+    icon: Link2,
+    run: (e, onOpenWikilink) => {
+      e.chain().focus().insertContent("[[").run();
+      onOpenWikilink();
+    },
+  },
+];
+
+interface SlashMenuProps {
+  editor: Editor;
+  open: boolean;
+  query: string;
+  position: { top: number; left: number };
+  slashRange: { from: number; to: number } | null;
+  onClose: () => void;
+  onOpenWikilink: () => void;
+}
+
+export function SlashMenu({
+  editor,
+  open,
+  query,
+  position,
+  slashRange,
+  onClose,
+  onOpenWikilink,
+}: SlashMenuProps) {
+  const [selectedIndex, setSelectedIndex] = useState(0);
+  const menuRef = useRef<HTMLDivElement>(null);
+
+  const q = query.trim().toLowerCase();
+  const filtered = SLASH_COMMANDS.filter(
+    (c) =>
+      !q ||
+      c.label.toLowerCase().includes(q) ||
+      c.desc.toLowerCase().includes(q) ||
+      c.keywords.some((k) => k.includes(q))
+  );
+
+  useEffect(() => {
+    setSelectedIndex(0);
+  }, [query, open]);
+
+  const execute = (item: SlashCommandItem) => {
+    if (slashRange) {
+      editor.chain().focus().deleteRange(slashRange).run();
+    }
+    item.run(editor, onOpenWikilink);
+    onClose();
+  };
+
+  useEffect(() => {
+    if (!open) return;
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "ArrowDown") {
+        e.preventDefault();
+        e.stopPropagation();
+        setSelectedIndex((i) => (filtered.length ? (i + 1) % filtered.length : 0));
+      } else if (e.key === "ArrowUp") {
+        e.preventDefault();
+        e.stopPropagation();
+        setSelectedIndex((i) => (filtered.length ? (i - 1 + filtered.length) % filtered.length : 0));
+      } else if (e.key === "Enter") {
+        if (filtered[selectedIndex]) {
+          e.preventDefault();
+          e.stopPropagation();
+          execute(filtered[selectedIndex]);
+        }
+      } else if (e.key === "Escape") {
+        e.preventDefault();
+        onClose();
+      }
+    };
+    window.addEventListener("keydown", onKeyDown, true);
+    return () => window.removeEventListener("keydown", onKeyDown, true);
+  }, [open, filtered, selectedIndex, slashRange]);
+
+  if (!open) return null;
+
+  const groups: Array<"Basic" | "Structured" | "Knowledge"> = ["Basic", "Structured", "Knowledge"];
+  let flatIdx = -1;
+
+  return (
+    <div
+      ref={menuRef}
+      className="affine-floating-menu"
+      style={{
+        position: "fixed",
+        top: Math.min(position.top + 8, window.innerHeight - 360),
+        left: Math.min(position.left, window.innerWidth - 300),
+        width: 280,
+        maxHeight: 340,
+        overflowY: "auto",
+        zIndex: 80,
+      }}
+      onMouseDown={(e) => e.preventDefault()}
+    >
+      {filtered.length === 0 ? (
+        <div style={{ padding: "12px 14px", fontSize: 12, color: "var(--text-muted)" }}>
+          No matching block for “/{query}”
+        </div>
+      ) : (
+        groups.map((group) => {
+          const items = filtered.filter((i) => i.group === group);
+          if (items.length === 0) return null;
+          return (
+            <div key={group} style={{ padding: "4px 6px" }}>
+              <div
+                style={{
+                  padding: "4px 8px",
+                  fontSize: 10.5,
+                  fontWeight: 600,
+                  textTransform: "uppercase",
+                  letterSpacing: "0.06em",
+                  color: "var(--text-muted)",
+                }}
+              >
+                {group}
+              </div>
+              {items.map((item) => {
+                flatIdx += 1;
+                const isSelected = flatIdx === selectedIndex;
+                const Icon = item.icon;
+                const currentIdx = flatIdx;
+                return (
+                  <button
+                    key={item.id}
+                    onMouseEnter={() => setSelectedIndex(currentIdx)}
+                    onClick={() => execute(item)}
+                    className={`affine-menu-item ${isSelected ? "selected" : ""}`}
+                  >
+                    <span className="affine-menu-icon">
+                      <Icon size={15} />
+                    </span>
+                    <div style={{ minWidth: 0 }}>
+                      <div style={{ fontWeight: 500, fontSize: 12.5, color: "var(--text-primary)" }}>
+                        {item.label}
+                      </div>
+                      <div style={{ fontSize: 11, color: "var(--text-muted)" }}>{item.desc}</div>
+                    </div>
+                  </button>
+                );
+              })}
+            </div>
+          );
+        })
+      )}
+    </div>
+  );
+}
