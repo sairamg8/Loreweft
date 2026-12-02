@@ -5,42 +5,91 @@ import { THEME_OPTIONS, useVaultStore } from "../store/useVaultStore";
 interface CommandPaletteProps {
   open: boolean;
   onClose: () => void;
+  onOpenSync: () => void;
 }
 
-export function CommandPalette({ open, onClose }: CommandPaletteProps) {
+export function CommandPalette({ open, onClose, onOpenSync }: CommandPaletteProps) {
   const { notes, setActiveNote, setMode, setTheme, openDailyNote, createNote } = useVaultStore();
   const [query, setQuery] = useState("");
+  const [selectedIndex, setSelectedIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
+  const listRef = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     if (open) {
       setQuery("");
+      setSelectedIndex(0);
       setTimeout(() => inputRef.current?.focus(), 10);
     }
   }, [open]);
 
-  if (!open) return null;
-
   const q = query.trim().toLowerCase();
   const items = [
-    ...notes.map((n) => ({
-      id: `note-${n.id}`,
-      label: n.title,
-      sub: `${n.folder} · ${n.status}`,
-      run: () => setActiveNote(n.id, true),
-    })),
-    { id: "cmd-daily", label: "Open Today's Daily Note", sub: "Command · ⌘D", run: () => openDailyNote() },
-    { id: "cmd-new", label: "Create New Note", sub: "Command", run: () => createNote("Projects", "Untitled Note") },
-    { id: "cmd-canvas", label: "Switch to Infinite Canvas", sub: "View", run: () => setMode("canvas") },
-    { id: "cmd-col", label: "Switch to Collections (Table / Kanban)", sub: "View", run: () => setMode("collections") },
-    { id: "cmd-graph", label: "Switch to Knowledge Graph", sub: "View", run: () => setMode("graph") },
-    ...THEME_OPTIONS.map((t) => ({
-      id: `theme-${t.id}`,
-      label: `Theme: ${t.label}`,
-      sub: t.desc,
-      run: () => setTheme(t.id),
-    })),
-  ].filter((item) => !q || item.label.toLowerCase().includes(q) || item.sub.toLowerCase().includes(q));
+    ...notes
+      .map((n) => {
+        const inTitle = n.title.toLowerCase().includes(q);
+        const inTags = n.tags.some((t) => t.toLowerCase().includes(q));
+        const bodyIdx = q ? n.body.toLowerCase().indexOf(q) : -1;
+        if (q && !inTitle && !inTags && bodyIdx === -1 && !n.folder.toLowerCase().includes(q)) {
+          return null;
+        }
+        let sub = `${n.folder} · ${n.status}`;
+        if (q && !inTitle && bodyIdx !== -1) {
+          const start = Math.max(0, bodyIdx - 20);
+          sub = `…${n.body.slice(start, start + 56).replace(/\n/g, " ")}…`;
+        }
+        return {
+          id: `note-${n.id}`,
+          label: n.title,
+          sub,
+          run: () => setActiveNote(n.id, true),
+        };
+      })
+      .filter((x): x is NonNullable<typeof x> => x !== null),
+    ...[
+      { id: "cmd-daily", label: "Open Today's Daily Note", sub: "Command · ⌘D", run: () => openDailyNote() },
+      { id: "cmd-new", label: "Create New Note", sub: "Command", run: () => createNote("Projects", "Untitled Note") },
+      { id: "cmd-sync", label: "Google Drive E2EE Sync & Backups", sub: "Sync Settings", run: () => onOpenSync() },
+      { id: "cmd-canvas", label: "Switch to Infinite Canvas", sub: "View", run: () => setMode("canvas") },
+      { id: "cmd-col", label: "Switch to Collections (Table / Kanban)", sub: "View", run: () => setMode("collections") },
+      { id: "cmd-graph", label: "Switch to Knowledge Graph", sub: "View", run: () => setMode("graph") },
+      ...THEME_OPTIONS.map((t) => ({
+        id: `theme-${t.id}`,
+        label: `Theme: ${t.label}`,
+        sub: t.desc,
+        run: () => setTheme(t.id),
+      })),
+    ].filter((item) => !q || item.label.toLowerCase().includes(q) || item.sub.toLowerCase().includes(q)),
+  ];
+
+  useEffect(() => {
+    setSelectedIndex(0);
+  }, [query]);
+
+  useEffect(() => {
+    if (!open || !listRef.current) return;
+    const el = listRef.current.querySelector(`[data-pal-idx="${selectedIndex}"]`);
+    if (el) el.scrollIntoView({ block: "nearest" });
+  }, [selectedIndex, open]);
+
+  if (!open) return null;
+
+  const onInputKeyDown = (e: React.KeyboardEvent<HTMLInputElement>) => {
+    if (e.key === "ArrowDown") {
+      e.preventDefault();
+      setSelectedIndex((i) => (items.length ? (i + 1) % items.length : 0));
+    } else if (e.key === "ArrowUp") {
+      e.preventDefault();
+      setSelectedIndex((i) => (items.length ? (i - 1 + items.length) % items.length : 0));
+    } else if (e.key === "Enter" && items[selectedIndex]) {
+      e.preventDefault();
+      items[selectedIndex].run();
+      onClose();
+    } else if (e.key === "Escape") {
+      e.preventDefault();
+      onClose();
+    }
+  };
 
   return (
     <div
@@ -85,7 +134,8 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
             ref={inputRef}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
-            placeholder="Jump to note, theme, or command..."
+            onKeyDown={onInputKeyDown}
+            placeholder="Search note titles, body text, tags, themes, or commands..."
             style={{
               flex: 1,
               border: "none",
@@ -99,33 +149,42 @@ export function CommandPalette({ open, onClose }: CommandPaletteProps) {
           </kbd>
         </div>
 
-        <div style={{ maxHeight: 320, overflowY: "auto", padding: 6, display: "grid", gap: 2 }}>
-          {items.map((item) => (
-            <button
-              key={item.id}
-              onClick={() => {
-                item.run();
-                onClose();
-              }}
-              style={{
-                display: "flex",
-                justifyContent: "space-between",
-                alignItems: "center",
-                padding: "9px 12px",
-                borderRadius: 8,
-                border: "none",
-                background: "transparent",
-                cursor: "pointer",
-                textAlign: "left",
-                fontSize: 13,
-              }}
-              onMouseEnter={(e) => (e.currentTarget.style.background = "var(--bg-surface-hover)")}
-              onMouseLeave={(e) => (e.currentTarget.style.background = "transparent")}
-            >
-              <span style={{ fontWeight: 500 }}>{item.label}</span>
-              <span style={{ fontSize: 11, color: "var(--text-muted)" }}>{item.sub}</span>
-            </button>
-          ))}
+        <div ref={listRef} style={{ maxHeight: 320, overflowY: "auto", padding: 6, display: "grid", gap: 2 }}>
+          {items.length === 0 ? (
+            <div style={{ padding: "14px 12px", fontSize: 12.5, color: "var(--text-muted)" }}>
+              No results for “{query}”
+            </div>
+          ) : (
+            items.map((item, idx) => (
+              <button
+                key={item.id}
+                data-pal-idx={idx}
+                onMouseEnter={() => setSelectedIndex(idx)}
+                onClick={() => {
+                  item.run();
+                  onClose();
+                }}
+                style={{
+                  display: "flex",
+                  justifyContent: "space-between",
+                  alignItems: "center",
+                  gap: 12,
+                  padding: "9px 12px",
+                  borderRadius: 8,
+                  border: "none",
+                  background: idx === selectedIndex ? "var(--bg-surface-hover)" : "transparent",
+                  cursor: "pointer",
+                  textAlign: "left",
+                  fontSize: 13,
+                }}
+              >
+                <span style={{ fontWeight: 500, whiteSpace: "nowrap" }}>{item.label}</span>
+                <span style={{ fontSize: 11, color: "var(--text-muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  {item.sub}
+                </span>
+              </button>
+            ))
+          )}
         </div>
       </div>
     </div>

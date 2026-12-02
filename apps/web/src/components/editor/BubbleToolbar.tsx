@@ -17,6 +17,7 @@ interface BubbleToolbarProps {
 
 export function BubbleToolbar({ editor }: BubbleToolbarProps) {
   const [coords, setCoords] = useState<{ top: number; left: number } | null>(null);
+  const [, setTick] = useState(0);
 
   useEffect(() => {
     const update = () => {
@@ -29,19 +30,26 @@ export function BubbleToolbar({ editor }: BubbleToolbarProps) {
         const start = editor.view.coordsAtPos(from);
         const end = editor.view.coordsAtPos(to);
         const centerX = (start.left + end.right) / 2;
+        const halfWidth = 132;
         setCoords({
-          top: Math.max(54, start.top - 46),
-          left: Math.max(160, Math.min(window.innerWidth - 180, centerX)),
+          top: Math.max(54, start.top - 48),
+          left: Math.max(halfWidth + 8, Math.min(window.innerWidth - halfWidth - 8, centerX)),
         });
+        setTick((t) => t + 1);
       } catch {
         setCoords(null);
       }
     };
 
+    const handleBlur = () => setCoords(null);
+
     editor.on("selectionUpdate", update);
-    editor.on("blur", () => setCoords(null));
+    editor.on("transaction", update);
+    editor.on("blur", handleBlur);
     return () => {
       editor.off("selectionUpdate", update);
+      editor.off("transaction", update);
+      editor.off("blur", handleBlur);
     };
   }, [editor]);
 

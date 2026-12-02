@@ -105,7 +105,10 @@ export const SLASH_COMMANDS: SlashCommandItem[] = [
         .insertContent({
           type: "callout",
           attrs: { kind: "tip" },
-          content: [{ type: "paragraph", content: [{ type: "text", text: "Key insight..." }] }],
+          content: [
+            { type: "paragraph", content: [{ type: "text", marks: [{ type: "bold" }], text: "Tip" }] },
+            { type: "paragraph", content: [{ type: "text", text: "Write your key insight here..." }] },
+          ],
         })
         .run(),
   },
@@ -203,6 +206,14 @@ export function SlashMenu({
     setSelectedIndex(0);
   }, [query, open]);
 
+  useEffect(() => {
+    if (!open || !menuRef.current) return;
+    const activeEl = menuRef.current.querySelector(".affine-menu-item.selected");
+    if (activeEl) {
+      activeEl.scrollIntoView({ block: "nearest" });
+    }
+  }, [selectedIndex, open]);
+
   const execute = (item: SlashCommandItem) => {
     if (slashRange) {
       editor.chain().focus().deleteRange(slashRange).run();
@@ -242,15 +253,19 @@ export function SlashMenu({
   const groups: Array<"Basic" | "Structured" | "Knowledge"> = ["Basic", "Structured", "Knowledge"];
   let flatIdx = -1;
 
+  const clampedTop = Math.max(12, Math.min(position.top + 8, window.innerHeight - 360));
+  const clampedLeft = Math.max(12, Math.min(position.left, window.innerWidth - 296));
+
   return (
     <div
       ref={menuRef}
       className="affine-floating-menu"
       style={{
         position: "fixed",
-        top: Math.min(position.top + 8, window.innerHeight - 360),
-        left: Math.min(position.left, window.innerWidth - 300),
+        top: clampedTop,
+        left: clampedLeft,
         width: 280,
+        maxWidth: "calc(100vw - 24px)",
         maxHeight: 340,
         overflowY: "auto",
         zIndex: 80,

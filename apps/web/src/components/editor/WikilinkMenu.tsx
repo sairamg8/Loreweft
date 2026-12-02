@@ -35,7 +35,8 @@ export function WikilinkMenu({
 
   const insertLink = (title: string, shouldCreate = false) => {
     if (shouldCreate) {
-      createNote("Projects", title);
+      // Create note silently without ripping focus away from the active document
+      createNote("Projects", title, false);
     }
     if (range) {
       editor
@@ -78,14 +79,18 @@ export function WikilinkMenu({
 
   if (!open) return null;
 
+  const clampedTop = Math.max(12, Math.min(position.top + 8, window.innerHeight - 280));
+  const clampedLeft = Math.max(12, Math.min(position.left, window.innerWidth - 280));
+
   return (
     <div
       className="affine-floating-menu"
       style={{
         position: "fixed",
-        top: Math.min(position.top + 8, window.innerHeight - 280),
-        left: Math.min(position.left, window.innerWidth - 280),
+        top: clampedTop,
+        left: clampedLeft,
         width: 264,
+        maxWidth: "calc(100vw - 24px)",
         maxHeight: 260,
         overflowY: "auto",
         zIndex: 82,

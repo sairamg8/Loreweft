@@ -1,5 +1,5 @@
 import { Download } from "lucide-react";
-import { parseMarkdownIntoNotePatch, serializeNoteMarkdown } from "../lib/markdown";
+import { parseMarkdownIntoNotePatch, sanitizeFilename, serializeNoteMarkdown } from "../lib/markdown";
 import { useVaultStore } from "../store/useVaultStore";
 
 export function SourceEditor() {
@@ -14,7 +14,7 @@ export function SourceEditor() {
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = `${note.title}.md`;
+    a.download = `${sanitizeFilename(note.title)}.md`;
     a.click();
     URL.revokeObjectURL(url);
   };
@@ -47,7 +47,7 @@ export function SourceEditor() {
           }}
         >
           <span style={{ fontFamily: "var(--font-mono)" }}>
-            {note.folder}/{note.title}.md
+            {note.folder}/{sanitizeFilename(note.title)}.md
           </span>
           <button className="icon-btn bordered" onClick={exportMarkdownFile}>
             <Download size={13} /> Export .md

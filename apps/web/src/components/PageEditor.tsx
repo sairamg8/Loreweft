@@ -11,18 +11,34 @@ import TableRow from "@tiptap/extension-table-row";
 import TableCell from "@tiptap/extension-table-cell";
 import TableHeader from "@tiptap/extension-table-header";
 import Link from "@tiptap/extension-link";
-import { ChevronDown, ChevronRight, GripVertical, Plus, Trash2 } from "lucide-react";
+import {
+  ArrowDown,
+  ArrowUp,
+  ChevronDown,
+  ChevronRight,
+  Copy,
+  GripVertical,
+  Plus,
+  Trash2,
+} from "lucide-react";
 import { editorJsonToMarkdown, markdownToEditorHtml } from "../lib/editorMarkdown";
 import { useVaultStore } from "../store/useVaultStore";
 import type { NoteStatus } from "../types/vault";
 import { BubbleToolbar } from "./editor/BubbleToolbar";
 import { Callout } from "./editor/CalloutExtension";
 import { SlashMenu } from "./editor/SlashMenu";
+import { WikilinkDecorator } from "./editor/WikilinkExtension";
 import { WikilinkMenu } from "./editor/WikilinkMenu";
 
 export function PageEditor() {
-  const { notes, activeNoteId, updateNote, deleteNote, setActiveNote } = useVaultStore();
+  const { notes, activeNoteId, updateNote, deleteNote, setActiveNote, createNote } = useVaultStore();
   const note = notes.find((n) => n.id === activeNoteId) ?? notes[0];
+
+  // Always-fresh refs to eliminate stale closure bugs inside useEditor callbacks (P0 #1)
+  const activeNoteRef = useRef(note);
+  activeNoteRef.current = note;
+  const notesRef = useRef(notes);
+  notesRef.current = notes;
 
   const [propsExpanded, setPropsExpanded] = useState(false);
   const [slashState, setSlashState] = useState<{
@@ -40,9 +56,10 @@ export function PageEditor() {
   }>({ open: false, query: "", position: { top: 0, left: 0 }, range: null });
 
   const [gutterTop, setGutterTop] = useState<number | null>(null);
+  const [blockMenuOpen, setBlockMenuOpen] = useState(false);
   const hoveredBlockPos = useRef<number | null>(null);
   const editorWrapRef = useRef<HTMLDivElement>(null);
-  const lastNoteIdRef = useRef<string | null>(null);
+  const lastSyncedRef = useRef<{ id: string; body: string }>({ id: "", body: "" });
   const suppressSyncRef = useRef(false);
 
   const editor = useEditor({
@@ -63,6 +80,7 @@ export function PageEditor() {
       TableHeader,
       TableCell,
       Callout,
+      WikilinkDecorator,
     ],
     content: note ? markdownToEditorHtml(note.body) : "",
     editorProps: {
@@ -71,29 +89,41 @@ export function PageEditor() {
         spellcheck: "false",
       },
       handleClick: (_view, _pos, event) => {
-        // Click on [[Note Title]] text to jump straight to that note
-        const target = event.target as HTMLElement | null;
-        if (!target) return false;
-        const text = target.textContent ?? "";
-        const match = text.match(/\[\[([^\]|#]+)/);
-        if (match && (event.metaKey || event.ctrlKey || target.classList.contains("wikilink"))) {
-          const dest = notes.find(
-            (n) => n.title.toLowerCase() === match[1].trim().toLowerCase()
-          );
-          if (dest) {
-            setActiveNote(dest.id, true);
-            return true;
-          }
+        const el = (event.target as HTMLElement | null)?.closest("[data-wikilink-target]") as HTMLElement | null;
+        if (!el) return false;
+        const targetTitle = el.getAttribute("data-wikilink-target")?.trim();
+        if (!targetTitle) return false;
+
+        const existing = notesRef.current.find(
+          (n) => n.title.toLowerCase() === targetTitle.toLowerCase()
+        );
+        if (existing) {
+          setActiveNote(existing.id, true);
+        } else {
+          createNote("Projects", targetTitle, true);
         }
-        return false;
+        return true;
       },
     },
+    onSelectionUpdate: () => {
+      setSlashState((s) => (s.open ? { ...s, open: false } : s));
+      setWikiState((s) => (s.open ? { ...s, open: false } : s));
+      setBlockMenuOpen(false);
+    },
+    onBlur: () => {
+      setTimeout(() => {
+        setSlashState((s) => (s.open ? { ...s, open: false } : s));
+        setWikiState((s) => (s.open ? { ...s, open: false } : s));
+        setBlockMenuOpen(false);
+      }, 140);
+    },
     onUpdate: ({ editor: ed }) => {
-      if (suppressSyncRef.current || !note) return;
+      const currentNote = activeNoteRef.current;
+      if (suppressSyncRef.current || !currentNote) return;
 
-      // 1. Detect /slash command and [[wikilink trigger at caret
+      // 1. Detect /slash command and [[wikilink trigger (disabled inside codeBlock)
       const { from, empty } = ed.state.selection;
-      if (empty) {
+      if (empty && !ed.isActive("codeBlock")) {
         const $from = ed.state.selection.$from;
         const textBefore = $from.parent.textBetween(0, $from.parentOffset, undefined, "\ufffc");
 
@@ -128,33 +158,40 @@ export function PageEditor() {
         } else {
           setWikiState((s) => (s.open ? { ...s, open: false } : s));
         }
+      } else {
+        setSlashState((s) => (s.open ? { ...s, open: false } : s));
+        setWikiState((s) => (s.open ? { ...s, open: false } : s));
       }
 
-      // 2. Persist Markdown back to vault store
+      // 2. Persist Markdown back to the ALWAYS-CURRENT active note
       const md = editorJsonToMarkdown(ed.getJSON());
-      if (md !== note.body) {
-        updateNote(note.id, { body: md });
+      lastSyncedRef.current = { id: currentNote.id, body: md };
+      if (md !== currentNote.body) {
+        updateNote(currentNote.id, { body: md });
       }
     },
   });
 
-  // Sync editor content when switching notes
+  // Sync editor content on note switch OR external body update (Source mode / Checkpoint restore / Sync pull)
   useEffect(() => {
     if (!editor || !note) return;
-    if (lastNoteIdRef.current !== note.id) {
+    const sameNote = lastSyncedRef.current.id === note.id;
+    const sameBody = lastSyncedRef.current.body === note.body;
+    if (!sameNote || !sameBody) {
       suppressSyncRef.current = true;
       editor.commands.setContent(markdownToEditorHtml(note.body));
       suppressSyncRef.current = false;
-      lastNoteIdRef.current = note.id;
+      lastSyncedRef.current = { id: note.id, body: note.body };
       setSlashState((s) => ({ ...s, open: false }));
       setWikiState((s) => ({ ...s, open: false }));
+      setBlockMenuOpen(false);
     }
-  }, [editor, note]);
+  }, [editor, note?.id, note?.body]);
 
   // Track hovered top-level block for AFFiNE left gutter (+ / ⋮⋮)
   const handleMouseMove = useCallback(
     (e: React.MouseEvent<HTMLDivElement>) => {
-      if (!editor || !editorWrapRef.current) return;
+      if (!editor || !editorWrapRef.current || blockMenuOpen) return;
       const pmDom = editor.view.dom;
       const wrapRect = editorWrapRef.current.getBoundingClientRect();
       const children = Array.from(pmDom.children) as HTMLElement[];
@@ -171,20 +208,89 @@ export function PageEditor() {
         }
       }
     },
-    [editor]
+    [editor, blockMenuOpen]
   );
+
+  const getHoveredBlockBounds = () => {
+    if (!editor) return null;
+    const pos = hoveredBlockPos.current ?? editor.state.selection.from;
+    const safePos = Math.max(0, Math.min(pos, editor.state.doc.content.size));
+    const $pos = editor.state.doc.resolve(safePos);
+    if ($pos.depth < 1) return null;
+    return {
+      from: $pos.before(1),
+      to: $pos.after(1),
+      index: $pos.index(0),
+      node: $pos.node(1),
+    };
+  };
 
   const insertBlockAndSlash = () => {
     if (!editor) return;
-    const pos = hoveredBlockPos.current ?? editor.state.doc.content.size;
-    const resolved = editor.state.doc.resolve(Math.min(pos, editor.state.doc.content.size));
-    const endOfBlock = resolved.depth >= 1 ? resolved.after(1) : editor.state.doc.content.size;
+    const bounds = getHoveredBlockBounds();
+    const insertAt = bounds ? bounds.to : editor.state.doc.content.size;
     editor
       .chain()
       .focus()
-      .insertContentAt(endOfBlock, { type: "paragraph", content: [{ type: "text", text: "/" }] })
-      .setTextSelection(endOfBlock + 2)
+      .insertContentAt(insertAt, { type: "paragraph", content: [{ type: "text", text: "/" }] })
+      .setTextSelection(insertAt + 2)
       .run();
+    setBlockMenuOpen(false);
+  };
+
+  const duplicateHoveredBlock = () => {
+    if (!editor) return;
+    const bounds = getHoveredBlockBounds();
+    if (!bounds) return;
+    editor.chain().focus().insertContentAt(bounds.to, bounds.node.toJSON()).run();
+    setBlockMenuOpen(false);
+  };
+
+  const deleteHoveredBlock = () => {
+    if (!editor) return;
+    const bounds = getHoveredBlockBounds();
+    if (!bounds) return;
+    editor.chain().focus().deleteRange({ from: bounds.from, to: bounds.to }).run();
+    setBlockMenuOpen(false);
+  };
+
+  const moveHoveredBlock = (direction: -1 | 1) => {
+    if (!editor) return;
+    const bounds = getHoveredBlockBounds();
+    if (!bounds) return;
+    const doc = editor.state.doc;
+    const targetIndex = bounds.index + direction;
+    if (targetIndex < 0 || targetIndex >= doc.childCount) return;
+
+    const json = bounds.node.toJSON();
+    const tr = editor.state.tr;
+    if (direction === -1) {
+      let prevStart = 0;
+      for (let i = 0; i < targetIndex; i++) prevStart += doc.child(i).nodeSize;
+      tr.delete(bounds.from, bounds.to);
+      tr.insert(prevStart, editor.schema.nodeFromJSON(json));
+    } else {
+      const nextNode = doc.child(targetIndex);
+      const insertPos = bounds.to + nextNode.nodeSize - bounds.node.nodeSize;
+      tr.delete(bounds.from, bounds.to);
+      tr.insert(insertPos, editor.schema.nodeFromJSON(json));
+    }
+    editor.view.dispatch(tr);
+    setBlockMenuOpen(false);
+  };
+
+  const turnHoveredBlockInto = (type: "paragraph" | "h1" | "h2" | "todo" | "bullet" | "code") => {
+    if (!editor) return;
+    const bounds = getHoveredBlockBounds();
+    if (!bounds) return;
+    const chain = editor.chain().focus().setTextSelection(bounds.from + 1);
+    if (type === "paragraph") chain.setParagraph().run();
+    else if (type === "h1") chain.setHeading({ level: 1 }).run();
+    else if (type === "h2") chain.setHeading({ level: 2 }).run();
+    else if (type === "todo") chain.toggleTaskList().run();
+    else if (type === "bullet") chain.toggleBulletList().run();
+    else if (type === "code") chain.toggleCodeBlock().run();
+    setBlockMenuOpen(false);
   };
 
   if (!note) return null;
@@ -192,20 +298,22 @@ export function PageEditor() {
   return (
     <div className="page-scroll">
       <article className="lore-prose">
-        {/* Compact AFFiNE-style Title */}
-        <h1
-          contentEditable
-          suppressContentEditableWarning
-          spellCheck={false}
-          onBlur={(e) => {
-            const val = e.currentTarget.innerText.trim();
-            if (val && val !== note.title) updateNote(note.id, { title: val });
+        {/* Controlled Title Input (Live Sync, Enter moves cleanly into TipTap body) */}
+        <input
+          type="text"
+          className="lore-title-input"
+          value={note.title}
+          placeholder="Untitled Note"
+          onChange={(e) => updateNote(note.id, { title: e.target.value })}
+          onKeyDown={(e) => {
+            if (e.key === "Enter") {
+              e.preventDefault();
+              editor?.chain().focus("start").run();
+            }
           }}
-        >
-          {note.title}
-        </h1>
+        />
 
-        {/* Collapsible Properties Strip (Clean AFFiNE Meta Bar) */}
+        {/* Collapsible Properties Strip */}
         <div style={{ marginBottom: 20 }}>
           <button
             onClick={() => setPropsExpanded((v) => !v)}
@@ -257,25 +365,43 @@ export function PageEditor() {
                 </div>
                 <div className="prop-cell">
                   <span style={{ color: "var(--text-secondary)" }}>folder</span>
-                  <span style={{ fontWeight: 500 }}>{note.folder}</span>
+                  <input
+                    type="text"
+                    value={note.folder}
+                    onChange={(e) => updateNote(note.id, { folder: e.target.value || "Projects" })}
+                    style={{ background: "transparent", border: "none", textAlign: "right", fontWeight: 500, width: 110, outline: "none" }}
+                  />
                 </div>
                 <div className="prop-cell">
                   <span style={{ color: "var(--text-secondary)" }}>tags</span>
-                  <span style={{ color: "var(--link)", fontWeight: 500 }}>
-                    {note.tags.map((t) => `#${t}`).join(" ")}
-                  </span>
+                  <input
+                    type="text"
+                    value={note.tags.join(", ")}
+                    placeholder="tag1, tag2"
+                    onChange={(e) =>
+                      updateNote(note.id, {
+                        tags: e.target.value
+                          .split(",")
+                          .map((t) => t.trim().replace(/^#/, ""))
+                          .filter(Boolean),
+                      })
+                    }
+                    style={{ background: "transparent", border: "none", textAlign: "right", color: "var(--link)", fontWeight: 500, width: 130, outline: "none" }}
+                  />
                 </div>
               </div>
             </div>
           )}
         </div>
 
-        {/* TipTap / ProseMirror AFFiNE-Style Rich Block Surface */}
+        {/* TipTap / ProseMirror AFFiNE-Style Rich Block Surface (expanded left hit zone for gutter) */}
         <div
           ref={editorWrapRef}
+          className="affine-editor-wrap"
           onMouseMove={handleMouseMove}
-          onMouseLeave={() => setGutterTop(null)}
-          style={{ position: "relative", minHeight: 420 }}
+          onMouseLeave={() => {
+            if (!blockMenuOpen) setGutterTop(null);
+          }}
         >
           {/* Floating Left Gutter (+ and ⋮⋮ handle on hovered block) */}
           {gutterTop !== null && (
@@ -293,11 +419,61 @@ export function PageEditor() {
               </button>
               <button
                 className="affine-gutter-btn"
-                title="Block handle"
-                onClick={insertBlockAndSlash}
+                title="Block actions (Move, Duplicate, Turn into, Delete)"
+                onClick={() => setBlockMenuOpen((v) => !v)}
               >
                 <GripVertical size={14} />
               </button>
+
+              {blockMenuOpen && (
+                <div
+                  className="affine-floating-menu"
+                  style={{
+                    position: "absolute",
+                    top: 26,
+                    left: 0,
+                    width: 196,
+                    padding: 6,
+                    zIndex: 70,
+                  }}
+                >
+                  <button className="affine-menu-item" onClick={() => moveHoveredBlock(-1)}>
+                    <ArrowUp size={13} /> <span style={{ fontSize: 12 }}>Move Up</span>
+                  </button>
+                  <button className="affine-menu-item" onClick={() => moveHoveredBlock(1)}>
+                    <ArrowDown size={13} /> <span style={{ fontSize: 12 }}>Move Down</span>
+                  </button>
+                  <button className="affine-menu-item" onClick={duplicateHoveredBlock}>
+                    <Copy size={13} /> <span style={{ fontSize: 12 }}>Duplicate</span>
+                  </button>
+                  <div style={{ height: 1, background: "var(--border-subtle)", margin: "4px 0" }} />
+                  <div style={{ padding: "2px 8px", fontSize: 10, color: "var(--text-muted)", textTransform: "uppercase" }}>
+                    Turn Into
+                  </div>
+                  <button className="affine-menu-item" onClick={() => turnHoveredBlockInto("paragraph")}>
+                    <span style={{ fontSize: 12 }}>Text</span>
+                  </button>
+                  <button className="affine-menu-item" onClick={() => turnHoveredBlockInto("h1")}>
+                    <span style={{ fontSize: 12 }}>Heading 1</span>
+                  </button>
+                  <button className="affine-menu-item" onClick={() => turnHoveredBlockInto("h2")}>
+                    <span style={{ fontSize: 12 }}>Heading 2</span>
+                  </button>
+                  <button className="affine-menu-item" onClick={() => turnHoveredBlockInto("todo")}>
+                    <span style={{ fontSize: 12 }}>To-do List</span>
+                  </button>
+                  <button className="affine-menu-item" onClick={() => turnHoveredBlockInto("bullet")}>
+                    <span style={{ fontSize: 12 }}>Bulleted List</span>
+                  </button>
+                  <button className="affine-menu-item" onClick={() => turnHoveredBlockInto("code")}>
+                    <span style={{ fontSize: 12 }}>Code Block</span>
+                  </button>
+                  <div style={{ height: 1, background: "var(--border-subtle)", margin: "4px 0" }} />
+                  <button className="affine-menu-item" onClick={deleteHoveredBlock} style={{ color: "var(--status-warn)" }}>
+                    <Trash2 size={13} /> <span style={{ fontSize: 12 }}>Delete Block</span>
+                  </button>
+                </div>
+              )}
             </div>
           )}
 

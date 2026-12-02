@@ -1,4 +1,5 @@
 import { useEffect, useState } from "react";
+import { FileCode2, FileText, GitFork, LayoutGrid, Network } from "lucide-react";
 import { CollectionsView } from "./components/CollectionsView";
 import { CommandPalette } from "./components/CommandPalette";
 import { GraphView } from "./components/GraphView";
@@ -7,8 +8,18 @@ import { PageEditor } from "./components/PageEditor";
 import { RightInspector } from "./components/RightInspector";
 import { Sidebar } from "./components/Sidebar";
 import { SourceEditor } from "./components/SourceEditor";
+import { SyncModal } from "./components/SyncModal";
 import { TopBar } from "./components/TopBar";
 import { FONT_PRESET_MAP, useVaultStore } from "./store/useVaultStore";
+import type { WorkspaceMode } from "./types/vault";
+
+const MOBILE_TABS: Array<{ id: WorkspaceMode; label: string; icon: typeof FileText }> = [
+  { id: "page", label: "Page", icon: FileText },
+  { id: "source", label: "Source", icon: FileCode2 },
+  { id: "canvas", label: "Canvas", icon: LayoutGrid },
+  { id: "collections", label: "Board", icon: GitFork },
+  { id: "graph", label: "Graph", icon: Network },
+];
 
 export function App() {
   const {
@@ -18,10 +29,13 @@ export function App() {
     sidebarOpen,
     inspectorOpen,
     setMode,
+    setSidebarOpen,
+    setInspectorOpen,
     openDailyNote,
   } = useVaultStore();
 
   const [paletteOpen, setPaletteOpen] = useState(false);
+  const [syncModalOpen, setSyncModalOpen] = useState(false);
 
   // Sync active theme (light | warm-light | dark | comfort-dark) to root HTML
   useEffect(() => {
@@ -44,6 +58,7 @@ export function App() {
     const onKeyDown = (e: KeyboardEvent) => {
       if (e.key === "Escape") {
         setPaletteOpen(false);
+        setSyncModalOpen(false);
         return;
       }
       if (!(e.metaKey || e.ctrlKey)) return;
@@ -69,7 +84,12 @@ export function App() {
       <TopBar onOpenPalette={() => setPaletteOpen(true)} />
 
       <div className="workspace-body">
-        {sidebarOpen && <Sidebar />}
+        {sidebarOpen && (
+          <>
+            <div className="drawer-backdrop" onClick={() => setSidebarOpen(false)} />
+            <Sidebar onOpenSync={() => setSyncModalOpen(true)} />
+          </>
+        )}
 
         <main className="main-stage">
           {activeMode === "page" && <PageEditor />}
@@ -79,10 +99,38 @@ export function App() {
           {activeMode === "graph" && <GraphView />}
         </main>
 
-        {inspectorOpen && <RightInspector />}
+        {inspectorOpen && (
+          <>
+            <div className="drawer-backdrop" onClick={() => setInspectorOpen(false)} />
+            <RightInspector />
+          </>
+        )}
       </div>
 
-      <CommandPalette open={paletteOpen} onClose={() => setPaletteOpen(false)} />
+      {/* Android / Mobile Bottom Navigation Bar (shown on <= 768px) */}
+      <nav className="mobile-bottom-nav" aria-label="Mobile Navigation">
+        {MOBILE_TABS.map((t) => {
+          const Icon = t.icon;
+          const active = activeMode === t.id;
+          return (
+            <button
+              key={t.id}
+              className={`mobile-nav-btn ${active ? "active" : ""}`}
+              onClick={() => setMode(t.id)}
+            >
+              <Icon size={18} />
+              <span>{t.label}</span>
+            </button>
+          );
+        })}
+      </nav>
+
+      <CommandPalette
+        open={paletteOpen}
+        onClose={() => setPaletteOpen(false)}
+        onOpenSync={() => setSyncModalOpen(true)}
+      />
+      <SyncModal open={syncModalOpen} onClose={() => setSyncModalOpen(false)} />
     </div>
   );
 }

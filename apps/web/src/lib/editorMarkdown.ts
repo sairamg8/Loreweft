@@ -2,12 +2,25 @@ import type { JSONContent } from "@tiptap/react";
 import { marked } from "marked";
 
 /**
+ * Replaces `==highlight==` outside fenced/inline code with `<mark>` before Markdown parsing.
+ */
+function preprocessHighlights(md: string): string {
+  const parts = md.split(/(```[\s\S]*?```|`[^`\n]*`)/g);
+  return parts
+    .map((segment, idx) => {
+      if (idx % 2 === 1) return segment; // inside code block/span
+      return segment.replace(/==([^=\n]+)==/g, "<mark>$1</mark>");
+    })
+    .join("");
+}
+
+/**
  * Converts stored Markdown into TipTap-compatible HTML (preserving task lists,
- * callouts, code blocks, tables, and [[wikilinks]]).
+ * callouts, highlights, underline, code blocks, tables, and [[wikilinks]]).
  */
 export function markdownToEditorHtml(markdown: string): string {
-  // 1. Pre-process Obsidian/AFFiNE callout blocks (> [!tip] Title\n> body)
-  const lines = markdown.split("\n");
+  const normalized = preprocessHighlights(markdown.replace(/\r\n/g, "\n"));
+  const lines = normalized.split("\n");
   const processed: string[] = [];
   let i = 0;
 
@@ -18,13 +31,16 @@ export function markdownToEditorHtml(markdown: string): string {
       const kind = calloutMatch[1].toLowerCase();
       const title = calloutMatch[2].trim();
       const bodyLines: string[] = [];
-      if (title) bodyLines.push(`**${title}**`);
       i++;
       while (i < lines.length && lines[i].startsWith(">")) {
         bodyLines.push(lines[i].replace(/^>\s?/, ""));
         i++;
       }
-      const innerHtml = marked.parse(bodyLines.join("\n"), { async: false }) as string;
+      // Keep title as its own paragraph separated from body so round-trip stays lossless
+      const sections: string[] = [];
+      if (title) sections.push(`**${title}**`);
+      if (bodyLines.length > 0) sections.push(bodyLines.join("\n"));
+      const innerHtml = marked.parse(sections.join("\n\n"), { async: false }) as string;
       processed.push(`<div data-callout="${kind}">${innerHtml}</div>`);
       continue;
     }
@@ -38,7 +54,7 @@ export function markdownToEditorHtml(markdown: string): string {
     breaks: false,
   }) as string;
 
-  // 2. Convert GFM checkbox lists into TipTap TaskList / TaskItem structure
+  // Convert GFM checkbox lists into TipTap TaskList / TaskItem structure
   html = html.replace(
     /<ul>\s*((?:<li>\s*<input[^>]*type="checkbox"[^>]*>[\s\S]*?<\/li>\s*)+)<\/ul>/gi,
     (_, items: string) => {
@@ -63,7 +79,11 @@ export function markdownToEditorHtml(markdown: string): string {
  */
 export function editorJsonToMarkdown(doc: JSONContent): string {
   if (!doc.content) return "";
-  return doc.content.map((node) => serializeBlock(node, 0)).filter((s) => s !== null).join("\n\n").trim();
+  return doc.content
+    .map((node) => serializeBlock(node, 0))
+    .filter((s) => s !== null)
+    .join("\n\n")
+    .trim();
 }
 
 function serializeInline(nodes?: JSONContent[]): string {
@@ -77,6 +97,7 @@ function serializeInline(nodes?: JSONContent[]): string {
         if (m.type === "code") text = `\`${text}\``;
         else if (m.type === "bold") text = `**${text}**`;
         else if (m.type === "italic") text = `*${text}*`;
+        else if (m.type === "underline") text = `<u>${text}</u>`;
         else if (m.type === "strike") text = `~~${text}~~`;
         else if (m.type === "highlight") text = `==${text}==`;
         else if (m.type === "link" && m.attrs?.href) text = `[${text}](${m.attrs.href})`;
@@ -136,10 +157,15 @@ function serializeBlock(node: JSONContent, depth: number): string {
         .join("\n");
     case "callout": {
       const kind = String(node.attrs?.kind ?? "tip");
-      const inner = (node.content ?? []).map((c) => serializeBlock(c, depth)).join("\n");
-      const innerLines = inner.split("\n");
-      const first = innerLines[0]?.replace(/^\*\*(.+)\*\*$/, "$1") ?? "";
-      const rest = innerLines.slice(1).map((l) => `> ${l}`).join("\n");
+      const children = (node.content ?? []).map((c) => serializeBlock(c, depth)).filter(Boolean);
+      const first = children[0]?.replace(/^\*\*(.+)\*\*$/, "$1") ?? "";
+      const rest = children
+        .slice(1)
+        .join("\n")
+        .split("\n")
+        .filter((l) => l.length > 0)
+        .map((l) => `> ${l}`)
+        .join("\n");
       return rest ? `> [!${kind}] ${first}\n${rest}` : `> [!${kind}] ${first}`;
     }
     case "codeBlock": {

@@ -7,15 +7,42 @@ pub struct WikiLink {
     pub is_embed: bool,
 }
 
-/// Extracts all `[[Target]]`, `[[Target|Alias]]`, `[[Target#Heading]]`, and `![[Embed]]` links.
+/// Extracts all `[[Target]]`, `[[Target|Alias]]`, `[[Target#Heading]]`, and `![[Embed]]` links,
+/// skipping fenced code blocks (```) and inline code spans (`...`).
 pub fn extract_wikilinks(markdown: &str) -> Vec<WikiLink> {
     let bytes = markdown.as_bytes();
     let mut links = Vec::new();
     let mut i = 0;
+    let mut in_fenced_code = false;
+    let mut in_inline_code = false;
 
-    while i + 3 < bytes.len() {
-        let is_embed = bytes[i] == b'!' && i + 4 < bytes.len() && bytes[i + 1] == b'[' && bytes[i + 2] == b'[';
-        let is_link = bytes[i] == b'[' && bytes[i + 1] == b'[';
+    while i < bytes.len() {
+        // Toggle fenced code blocks at start of line or anywhere ``` appears
+        if i + 2 < bytes.len() && bytes[i] == b'`' && bytes[i + 1] == b'`' && bytes[i + 2] == b'`' {
+            in_fenced_code = !in_fenced_code;
+            i += 3;
+            continue;
+        }
+        if in_fenced_code {
+            i += 1;
+            continue;
+        }
+        if bytes[i] == b'`' {
+            in_inline_code = !in_inline_code;
+            i += 1;
+            continue;
+        }
+        if in_inline_code {
+            if bytes[i] == b'\n' {
+                in_inline_code = false;
+            }
+            i += 1;
+            continue;
+        }
+
+        let is_embed =
+            bytes[i] == b'!' && i + 4 < bytes.len() && bytes[i + 1] == b'[' && bytes[i + 2] == b'[';
+        let is_link = i + 3 < bytes.len() && bytes[i] == b'[' && bytes[i + 1] == b'[';
 
         if is_embed || is_link {
             let start = if is_embed { i + 3 } else { i + 2 };
@@ -54,15 +81,15 @@ mod tests {
     use super::*;
 
     #[test]
-    fn extracts_standard_alias_heading_and_embed_links() {
-        let md = "See [[Google Drive E2EE Sync]], [[Local-First Software|Local First]], [[Arch#Storage]], and ![[diagram.png]].";
+    fn extracts_links_and_ignores_code_blocks() {
+        let md = "See [[Google Drive E2EE Sync]], `[[Ignored Inline]]`, [[Local-First Software|Local First]], [[Arch#Storage]], and ![[diagram.png]].\n```rust\n// [[Ignored Fenced]]\n```\nAfter [[Valid After]].";
         let links = extract_wikilinks(md);
-        assert_eq!(links.len(), 4);
+        assert_eq!(links.len(), 5);
         assert_eq!(links[0].target, "Google Drive E2EE Sync");
-        assert!(!links[0].is_embed);
         assert_eq!(links[1].alias.as_deref(), Some("Local First"));
         assert_eq!(links[2].heading.as_deref(), Some("Storage"));
         assert!(links[3].is_embed);
         assert_eq!(links[3].target, "diagram.png");
+        assert_eq!(links[4].target, "Valid After");
     }
 }

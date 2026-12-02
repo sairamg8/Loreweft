@@ -1,12 +1,15 @@
 import { useState } from "react";
-import { ArrowRight } from "lucide-react";
+import { ArrowRight, ArrowUpDown, Plus, Search } from "lucide-react";
 import { extractWikilinks } from "../lib/markdown";
 import { STATUS_ORDER, useVaultStore } from "../store/useVaultStore";
 import type { NoteStatus } from "../types/vault";
 
 export function CollectionsView() {
-  const { notes, setActiveNote, updateNote } = useVaultStore();
+  const { notes, setActiveNote, updateNote, createNote } = useVaultStore();
   const [view, setView] = useState<"table" | "board">("table");
+  const [filter, setFilter] = useState("");
+  const [sortBy, setSortBy] = useState<"updatedAt" | "title" | "status">("updatedAt");
+  const [sortAsc, setSortAsc] = useState(false);
 
   const statusLabel: Record<NoteStatus, string> = {
     backlog: "Backlog",
@@ -14,9 +17,34 @@ export function CollectionsView() {
     done: "Done",
   };
 
+  const q = filter.trim().toLowerCase();
+  const filtered = notes
+    .filter(
+      (n) =>
+        !q ||
+        n.title.toLowerCase().includes(q) ||
+        n.folder.toLowerCase().includes(q) ||
+        n.tags.some((t) => t.toLowerCase().includes(q))
+    )
+    .sort((a, b) => {
+      let cmp = 0;
+      if (sortBy === "title") cmp = a.title.localeCompare(b.title);
+      else if (sortBy === "status") cmp = STATUS_ORDER.indexOf(a.status) - STATUS_ORDER.indexOf(b.status);
+      else cmp = a.updatedAt - b.updatedAt;
+      return sortAsc ? cmp : -cmp;
+    });
+
+  const toggleSort = (col: "updatedAt" | "title" | "status") => {
+    if (sortBy === col) setSortAsc((v) => !v);
+    else {
+      setSortBy(col);
+      setSortAsc(col === "title");
+    }
+  };
+
   return (
-    <div style={{ flex: 1, overflowY: "auto", padding: "32px 40px", userSelect: "text" }}>
-      <div style={{ maxWidth: 1020, margin: "0 auto", display: "grid", gap: 20 }}>
+    <div style={{ flex: 1, overflowY: "auto", padding: "28px 36px", userSelect: "text" }}>
+      <div style={{ maxWidth: 1020, margin: "0 auto", display: "grid", gap: 18 }}>
         <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", flexWrap: "wrap", gap: 12 }}>
           <div>
             <h2 style={{ margin: 0, fontSize: 20, fontWeight: 650, letterSpacing: "-0.02em" }}>
@@ -26,12 +54,54 @@ export function CollectionsView() {
               Live SQL-style view over YAML frontmatter. Mutating status updates the underlying note directly.
             </p>
           </div>
-          <div className="mode-bar">
-            <button className={`mode-btn ${view === "table" ? "active" : ""}`} onClick={() => setView("table")}>
-              Table
-            </button>
-            <button className={`mode-btn ${view === "board" ? "active" : ""}`} onClick={() => setView("board")}>
-              Kanban Board
+          <div style={{ display: "flex", alignItems: "center", gap: 8, flexWrap: "wrap" }}>
+            <div
+              style={{
+                display: "flex",
+                alignItems: "center",
+                gap: 6,
+                padding: "4px 10px",
+                borderRadius: 8,
+                border: "1px solid var(--border-subtle)",
+                background: "var(--bg-surface)",
+                fontSize: 12,
+              }}
+            >
+              <Search size={13} style={{ color: "var(--text-muted)" }} />
+              <input
+                value={filter}
+                onChange={(e) => setFilter(e.target.value)}
+                placeholder="Filter notes or #tags..."
+                style={{ border: "none", background: "transparent", outline: "none", width: 150, fontSize: 12 }}
+              />
+            </div>
+
+            <div className="mode-bar">
+              <button className={`mode-btn ${view === "table" ? "active" : ""}`} onClick={() => setView("table")}>
+                Table
+              </button>
+              <button className={`mode-btn ${view === "board" ? "active" : ""}`} onClick={() => setView("board")}>
+                Kanban Board
+              </button>
+            </div>
+
+            <button
+              onClick={() => createNote("Projects", "New Collection Note")}
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 5,
+                padding: "6px 11px",
+                borderRadius: 8,
+                border: "none",
+                background: "var(--accent)",
+                color: "var(--accent-fg)",
+                fontSize: 12,
+                fontWeight: 600,
+                cursor: "pointer",
+              }}
+            >
+              <Plus size={13} /> New Note
             </button>
           </div>
         </div>
@@ -48,15 +118,29 @@ export function CollectionsView() {
             <table className="data-table">
               <thead>
                 <tr>
-                  <th>Title</th>
+                  <th>
+                    <button
+                      onClick={() => toggleSort("title")}
+                      style={{ background: "none", border: "none", display: "inline-flex", alignItems: "center", gap: 4, cursor: "pointer", fontWeight: 500 }}
+                    >
+                      Title <ArrowUpDown size={11} />
+                    </button>
+                  </th>
                   <th>Folder</th>
-                  <th>Status</th>
+                  <th>
+                    <button
+                      onClick={() => toggleSort("status")}
+                      style={{ background: "none", border: "none", display: "inline-flex", alignItems: "center", gap: 4, cursor: "pointer", fontWeight: 500 }}
+                    >
+                      Status <ArrowUpDown size={11} />
+                    </button>
+                  </th>
                   <th>Tags</th>
                   <th style={{ textAlign: "right" }}>Links</th>
                 </tr>
               </thead>
               <tbody>
-                {notes.map((n) => (
+                {filtered.map((n) => (
                   <tr key={n.id}>
                     <td>
                       <button
@@ -108,7 +192,7 @@ export function CollectionsView() {
         ) : (
           <div className="kanban-grid">
             {STATUS_ORDER.map((status) => {
-              const items = notes.filter((n) => n.status === status);
+              const items = filtered.filter((n) => n.status === status);
               return (
                 <div
                   key={status}
@@ -124,9 +208,19 @@ export function CollectionsView() {
                 >
                   <div style={{ display: "flex", justifyContent: "space-between", alignItems: "center", fontSize: 12.5, fontWeight: 600 }}>
                     <span>{statusLabel[status]}</span>
-                    <span style={{ fontFamily: "var(--font-mono)", fontSize: 11, color: "var(--text-muted)" }}>
-                      {items.length}
-                    </span>
+                    <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                      <span style={{ fontFamily: "var(--font-mono)", fontSize: 11, color: "var(--text-muted)" }}>
+                        {items.length}
+                      </span>
+                      <button
+                        className="icon-btn"
+                        style={{ height: 22, padding: "0 4px" }}
+                        title={`Add note in ${statusLabel[status]}`}
+                        onClick={() => createNote("Projects", "Untitled Note", true, status)}
+                      >
+                        <Plus size={12} />
+                      </button>
+                    </div>
                   </div>
                   {items.map((n) => (
                     <div

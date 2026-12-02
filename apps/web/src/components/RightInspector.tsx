@@ -1,8 +1,16 @@
+import { BookmarkPlus, RotateCcw } from "lucide-react";
 import { extractHeadings, extractWikilinks, formatRelativeTime } from "../lib/markdown";
 import { useVaultStore } from "../store/useVaultStore";
 
 export function RightInspector() {
-  const { notes, activeNoteId, setActiveNote } = useVaultStore();
+  const {
+    notes,
+    checkpoints,
+    activeNoteId,
+    setActiveNote,
+    saveCheckpoint,
+    restoreCheckpoint,
+  } = useVaultStore();
   const note = notes.find((n) => n.id === activeNoteId) ?? notes[0];
   if (!note) return null;
 
@@ -13,6 +21,15 @@ export function RightInspector() {
   );
 
   const headings = extractHeadings(note.body);
+  const noteCheckpoints = checkpoints.filter((c) => c.noteId === note.id);
+
+  const scrollToHeading = (headingText: string) => {
+    const els = Array.from(document.querySelectorAll(".affine-prosemirror h1, .affine-prosemirror h2, .affine-prosemirror h3"));
+    const match = els.find((el) => el.textContent?.trim().toLowerCase() === headingText.toLowerCase());
+    if (match) {
+      match.scrollIntoView({ behavior: "smooth", block: "center" });
+    }
+  };
 
   return (
     <aside className="inspector">
@@ -60,7 +77,7 @@ export function RightInspector() {
           )}
         </div>
 
-        {/* Document Outline */}
+        {/* Clickable Document Outline */}
         <div>
           <div style={{ fontSize: 11, fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.05em", color: "var(--text-muted)", marginBottom: 8 }}>
             Outline
@@ -68,39 +85,90 @@ export function RightInspector() {
           {headings.length === 0 ? (
             <div style={{ color: "var(--text-muted)", fontStyle: "italic" }}>No headings</div>
           ) : (
-            <div style={{ display: "grid", gap: 4 }}>
+            <div style={{ display: "grid", gap: 2 }}>
               {headings.map((h) => (
-                <div
+                <button
                   key={h.lineIndex}
+                  onClick={() => scrollToHeading(h.text)}
                   style={{
-                    paddingLeft: (h.level - 1) * 10,
+                    textAlign: "left",
+                    padding: "4px 6px",
+                    paddingLeft: 6 + (h.level - 1) * 10,
+                    border: "none",
+                    borderRadius: 6,
+                    background: "transparent",
                     color: "var(--text-secondary)",
+                    cursor: "pointer",
                     overflow: "hidden",
                     textOverflow: "ellipsis",
                     whiteSpace: "nowrap",
                   }}
                 >
                   {h.text}
-                </div>
+                </button>
               ))}
             </div>
           )}
         </div>
 
-        {/* Version History */}
+        {/* Real Save & Restore Local Checkpoints */}
         <div>
-          <div style={{ fontSize: 11, fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.05em", color: "var(--text-muted)", marginBottom: 8 }}>
-            Local Checkpoints
+          <div
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              marginBottom: 8,
+            }}
+          >
+            <span style={{ fontSize: 11, fontWeight: 600, textTransform: "uppercase", letterSpacing: "0.05em", color: "var(--text-muted)" }}>
+              Checkpoints ({noteCheckpoints.length})
+            </span>
+            <button
+              className="icon-btn bordered"
+              style={{ height: 22, fontSize: 11, padding: "0 6px" }}
+              onClick={() => saveCheckpoint(note.id)}
+              title="Save local snapshot of this note"
+            >
+              <BookmarkPlus size={12} /> Save
+            </button>
           </div>
           <div style={{ display: "grid", gap: 6, fontSize: 11, color: "var(--text-secondary)" }}>
             <div style={{ padding: "7px 9px", borderRadius: 8, background: "var(--bg-surface)", border: "1px solid var(--border-subtle)", display: "flex", justifyContent: "space-between" }}>
-              <span style={{ color: "var(--text-primary)", fontWeight: 500 }}>Current Frontier</span>
+              <span style={{ color: "var(--text-primary)", fontWeight: 500 }}>Current</span>
               <span>{formatRelativeTime(note.updatedAt)}</span>
             </div>
-            <div style={{ padding: "7px 9px", borderRadius: 8, border: "1px solid var(--border-subtle)", display: "flex", justifyContent: "space-between" }}>
-              <span>Loro Snapshot #12</span>
-              <span>30m ago</span>
-            </div>
+            {noteCheckpoints.map((cp) => (
+              <div
+                key={cp.id}
+                style={{
+                  padding: "7px 9px",
+                  borderRadius: 8,
+                  border: "1px solid var(--border-subtle)",
+                  display: "flex",
+                  alignItems: "center",
+                  justifyContent: "space-between",
+                  gap: 6,
+                }}
+              >
+                <div style={{ minWidth: 0 }}>
+                  <div style={{ fontWeight: 500, color: "var(--text-primary)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    {cp.label}
+                  </div>
+                  <div style={{ fontSize: 10, color: "var(--text-muted)" }}>
+                    {formatRelativeTime(cp.createdAt)}
+                  </div>
+                </div>
+                <button
+                  className="icon-btn"
+                  style={{ height: 22, padding: "0 5px" }}
+                  onClick={() => restoreCheckpoint(cp.id)}
+                  title="Restore this snapshot"
+                >
+                  <RotateCcw size={12} />
+                </button>
+              </div>
+            ))}
           </div>
         </div>
       </div>

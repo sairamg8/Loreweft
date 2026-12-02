@@ -17,6 +17,15 @@ export interface VaultNote {
   createdAt: number;
 }
 
+export interface NoteCheckpoint {
+  id: string;
+  noteId: string;
+  label: string;
+  title: string;
+  body: string;
+  createdAt: number;
+}
+
 export interface CanvasNode {
   id: string;
   type: "note" | "sticky";
@@ -45,7 +54,7 @@ export interface TypographySettings {
 
 export interface SyncState {
   offline: boolean;
-  status: "synced" | "syncing" | "offline" | "error";
+  status: "local" | "synced" | "syncing" | "offline" | "error";
   pendingDeltas: number;
   lastSyncedAt: number | null;
   googleConnected: boolean;

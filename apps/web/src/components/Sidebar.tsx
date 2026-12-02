@@ -6,12 +6,16 @@ import {
   GitFork,
   LayoutGrid,
   Plus,
-  RefreshCw,
+  Settings2,
 } from "lucide-react";
 import { formatRelativeTime } from "../lib/markdown";
 import { useVaultStore } from "../store/useVaultStore";
 
-export function Sidebar() {
+interface SidebarProps {
+  onOpenSync: () => void;
+}
+
+export function Sidebar({ onOpenSync }: SidebarProps) {
   const {
     notes,
     activeNoteId,
@@ -24,8 +28,12 @@ export function Sidebar() {
     createNote,
     openDailyNote,
     setOffline,
-    triggerSync,
+    setSidebarOpen,
   } = useVaultStore();
+
+  const closeOnMobile = () => {
+    if (window.innerWidth <= 900) setSidebarOpen(false);
+  };
 
   const filteredNotes = activeTagFilter
     ? notes.filter((n) => n.tags.includes(activeTagFilter))
@@ -40,11 +48,29 @@ export function Sidebar() {
   const allTags = Array.from(new Set(notes.flatMap((n) => n.tags))).sort();
 
   const syncDotColor =
-    sync.status === "offline"
+    sync.status === "offline" || sync.status === "error"
       ? "var(--status-warn)"
       : sync.status === "syncing"
       ? "var(--accent)"
-      : "var(--status-ok)";
+      : sync.status === "synced"
+      ? "var(--status-ok)"
+      : "var(--status-info)";
+
+  const syncTitle = sync.offline
+    ? "Offline (Local Only)"
+    : sync.status === "syncing"
+    ? "Encrypting → Drive..."
+    : sync.status === "synced"
+    ? "Drive E2EE Synced"
+    : sync.status === "error"
+    ? "Sync Error"
+    : "Local Vault Only";
+
+  const syncSubtitle = sync.offline
+    ? `${sync.pendingDeltas} delta(s) queued`
+    : sync.lastSyncedAt
+    ? `AES-GCM · ${formatRelativeTime(sync.lastSyncedAt)}`
+    : "Configure Drive E2EE";
 
   return (
     <aside className="sidebar">
@@ -66,7 +92,10 @@ export function Sidebar() {
         </div>
         <button
           className="icon-btn bordered"
-          onClick={() => createNote("Projects", "Untitled Note")}
+          onClick={() => {
+            createNote("Projects", "Untitled Note");
+            closeOnMobile();
+          }}
           title="New Note"
         >
           <Plus size={14} />
@@ -78,7 +107,10 @@ export function Sidebar() {
         <button
           className="icon-btn"
           style={{ justifyContent: "space-between", width: "100%", fontSize: 12 }}
-          onClick={openDailyNote}
+          onClick={() => {
+            openDailyNote();
+            closeOnMobile();
+          }}
         >
           <span style={{ display: "flex", alignItems: "center", gap: 8 }}>
             <Calendar size={14} /> Daily Note
@@ -90,14 +122,20 @@ export function Sidebar() {
         <button
           className={`icon-btn ${activeMode === "canvas" ? "active" : ""}`}
           style={{ justifyContent: "flex-start", width: "100%", fontSize: 12 }}
-          onClick={() => setMode("canvas")}
+          onClick={() => {
+            setMode("canvas");
+            closeOnMobile();
+          }}
         >
           <LayoutGrid size={14} /> Architecture.canvas
         </button>
         <button
           className={`icon-btn ${activeMode === "collections" ? "active" : ""}`}
           style={{ justifyContent: "flex-start", width: "100%", fontSize: 12 }}
-          onClick={() => setMode("collections")}
+          onClick={() => {
+            setMode("collections");
+            closeOnMobile();
+          }}
         >
           <GitFork size={14} /> Roadmap Collection
         </button>
@@ -157,7 +195,10 @@ export function Sidebar() {
                 return (
                   <button
                     key={n.id}
-                    onClick={() => setActiveNote(n.id, activeMode !== "source")}
+                    onClick={() => {
+                      setActiveNote(n.id, activeMode !== "source");
+                      closeOnMobile();
+                    }}
                     style={{
                       width: "100%",
                       textAlign: "left",
@@ -219,7 +260,7 @@ export function Sidebar() {
         </div>
       </div>
 
-      {/* Google Drive E2EE Sync Footer */}
+      {/* Honest Google Drive E2EE Sync Footer */}
       <div
         style={{
           padding: "10px 12px",
@@ -230,8 +271,21 @@ export function Sidebar() {
           gap: 6,
         }}
       >
-        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between" }}>
-          <div style={{ display: "flex", alignItems: "center", gap: 7, minWidth: 0 }}>
+        <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+          <button
+            onClick={onOpenSync}
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 7,
+              minWidth: 0,
+              background: "none",
+              border: "none",
+              padding: 0,
+              cursor: "pointer",
+              textAlign: "left",
+            }}
+          >
             <span
               style={{
                 width: 8,
@@ -242,20 +296,16 @@ export function Sidebar() {
               }}
             />
             <span style={{ fontWeight: 500, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-              {sync.offline
-                ? "Offline (Local Only)"
-                : sync.status === "syncing"
-                ? "Encrypting → Drive..."
-                : "Drive E2EE Synced"}
+              {syncTitle}
             </span>
-          </div>
+          </button>
           <button
             className="icon-btn"
             style={{ height: 24, padding: "0 6px" }}
-            onClick={triggerSync}
-            title="Sync Now"
+            onClick={onOpenSync}
+            title="Configure Google Drive E2EE Sync & Backups"
           >
-            <RefreshCw size={12} />
+            <Settings2 size={13} />
           </button>
         </div>
         <div
@@ -267,14 +317,10 @@ export function Sidebar() {
             color: "var(--text-muted)",
           }}
         >
-          <span>
-            {sync.offline
-              ? `${sync.pendingDeltas} delta(s) queued`
-              : sync.lastSyncedAt
-              ? `AES-GCM · ${formatRelativeTime(sync.lastSyncedAt)}`
-              : "Ready"}
+          <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+            {syncSubtitle}
           </span>
-          <label style={{ display: "flex", alignItems: "center", gap: 4, cursor: "pointer" }}>
+          <label style={{ display: "flex", alignItems: "center", gap: 4, cursor: "pointer", flexShrink: 0 }}>
             <input
               type="checkbox"
               checked={sync.offline}

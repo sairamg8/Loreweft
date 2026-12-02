@@ -1,5 +1,6 @@
 import { useRef, useState } from "react";
-import { Download, Minus, Plus, RotateCcw } from "lucide-react";
+import { Download, FilePlus2, Link2, Minus, Plus, RotateCcw, X } from "lucide-react";
+import { sanitizeFilename } from "../lib/markdown";
 import { useVaultStore } from "../store/useVaultStore";
 
 export function InfiniteCanvas() {
@@ -9,19 +10,37 @@ export function InfiniteCanvas() {
     canvasEdges,
     moveCanvasNode,
     addStickyNode,
+    addNoteCard,
     updateStickyNode,
+    updateStickyTitle,
+    deleteCanvasNode,
+    addCanvasEdge,
     setActiveNote,
     markDirty,
   } = useVaultStore();
 
   const [pan, setPan] = useState({ x: 32, y: 32 });
   const [zoom, setZoom] = useState(1);
+  const [notePickerOpen, setNotePickerOpen] = useState(false);
+  const [linkFromId, setLinkFromId] = useState<string | null>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
+
+  const onViewportWheel = (e: React.WheelEvent<HTMLDivElement>) => {
+    if (e.ctrlKey || e.metaKey) {
+      e.preventDefault();
+      const delta = e.deltaY < 0 ? 0.08 : -0.08;
+      setZoom((z) => Math.max(0.4, Math.min(2.0, Number((z + delta).toFixed(2)))));
+    } else {
+      setPan((p) => ({ x: p.x - e.deltaX, y: p.y - e.deltaY }));
+    }
+  };
 
   const onViewportPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
     if ((e.target as HTMLElement).closest(".canvas-card") || (e.target as HTMLElement).closest(".canvas-toolbar")) {
       return;
     }
+    setNotePickerOpen(false);
+    setLinkFromId(null);
     const startX = e.clientX;
     const startY = e.clientY;
     const origX = pan.x;
@@ -30,17 +49,28 @@ export function InfiniteCanvas() {
     const onMove = (ev: PointerEvent) => {
       setPan({ x: origX + (ev.clientX - startX), y: origY + (ev.clientY - startY) });
     };
-    const onUp = () => {
+    const cleanup = () => {
       window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointerup", cleanup);
+      window.removeEventListener("pointercancel", cleanup);
     };
     window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointerup", cleanup);
+    window.addEventListener("pointercancel", cleanup);
   };
 
   const startCardDrag = (e: React.PointerEvent, nodeId: string, origX: number, origY: number) => {
-    if ((e.target as HTMLElement).tagName === "BUTTON") return;
+    if ((e.target as HTMLElement).closest("button") || (e.target as HTMLElement).tagName === "INPUT") return;
     e.stopPropagation();
+
+    if (linkFromId) {
+      if (linkFromId !== nodeId) {
+        addCanvasEdge(linkFromId, nodeId, "relates");
+      }
+      setLinkFromId(null);
+      return;
+    }
+
     const startX = e.clientX;
     const startY = e.clientY;
 
@@ -51,20 +81,31 @@ export function InfiniteCanvas() {
         Math.round(origY + (ev.clientY - startY) / zoom)
       );
     };
-    const onUp = () => {
+    const cleanup = () => {
       window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", onUp);
+      window.removeEventListener("pointerup", cleanup);
+      window.removeEventListener("pointercancel", cleanup);
       markDirty();
     };
     window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", onUp);
+    window.addEventListener("pointerup", cleanup);
+    window.addEventListener("pointercancel", cleanup);
   };
 
   const exportJsonCanvas = () => {
     const jsonCanvas = {
       nodes: canvasNodes.map((n) =>
         n.type === "note"
-          ? { id: n.id, type: "file", file: `${notes.find((x) => x.id === n.noteId)?.title ?? "Note"}.md`, loreweftNoteId: n.noteId, x: n.x, y: n.y, width: n.w, height: n.h }
+          ? {
+              id: n.id,
+              type: "file",
+              file: `${sanitizeFilename(notes.find((x) => x.id === n.noteId)?.title ?? "Note")}.md`,
+              loreweftNoteId: n.noteId,
+              x: n.x,
+              y: n.y,
+              width: n.w,
+              height: n.h,
+            }
           : { id: n.id, type: "text", text: n.text ?? "", x: n.x, y: n.y, width: n.w, height: n.h }
       ),
       edges: canvasEdges.map((e) => ({ id: e.id, fromNode: e.from, toNode: e.to, label: e.label })),
@@ -79,7 +120,12 @@ export function InfiniteCanvas() {
   };
 
   return (
-    <div ref={viewportRef} className="canvas-viewport" onPointerDown={onViewportPointerDown}>
+    <div
+      ref={viewportRef}
+      className="canvas-viewport"
+      onWheel={onViewportWheel}
+      onPointerDown={onViewportPointerDown}
+    >
       {/* Floating Toolbar */}
       <div
         className="canvas-toolbar"
@@ -90,6 +136,7 @@ export function InfiniteCanvas() {
           zIndex: 20,
           display: "flex",
           alignItems: "center",
+          flexWrap: "wrap",
           gap: 6,
           padding: 6,
           borderRadius: 11,
@@ -97,6 +144,7 @@ export function InfiniteCanvas() {
           border: "1px solid var(--border-subtle)",
           boxShadow: "var(--shadow-md)",
           fontSize: 12,
+          maxWidth: "calc(100% - 28px)",
         }}
       >
         <button
@@ -114,24 +162,86 @@ export function InfiniteCanvas() {
             cursor: "pointer",
           }}
         >
-          <Plus size={13} /> Sticky Card
+          <Plus size={13} /> Sticky
         </button>
+
+        <div style={{ position: "relative" }}>
+          <button
+            className="icon-btn bordered"
+            onClick={() => setNotePickerOpen((v) => !v)}
+            title="Place an existing vault note onto canvas"
+          >
+            <FilePlus2 size={13} /> Note Card
+          </button>
+          {notePickerOpen && (
+            <div
+              className="affine-floating-menu"
+              style={{
+                position: "absolute",
+                top: 34,
+                left: 0,
+                width: 220,
+                maxHeight: 220,
+                overflowY: "auto",
+                padding: 5,
+                zIndex: 40,
+              }}
+            >
+              {notes.map((n) => (
+                <button
+                  key={n.id}
+                  className="affine-menu-item"
+                  onClick={() => {
+                    addNoteCard(n.id);
+                    setNotePickerOpen(false);
+                  }}
+                >
+                  <span style={{ fontSize: 12, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                    {n.title}
+                  </span>
+                </button>
+              ))}
+            </div>
+          )}
+        </div>
+
         <button className="icon-btn" onClick={() => { setPan({ x: 32, y: 32 }); setZoom(1); }} title="Reset Viewport">
           <RotateCcw size={13} />
         </button>
-        <button className="icon-btn" onClick={() => setZoom((z) => Math.max(0.5, Number((z - 0.1).toFixed(2))))}>
+        <button className="icon-btn" onClick={() => setZoom((z) => Math.max(0.4, Number((z - 0.1).toFixed(2))))}>
           <Minus size={13} />
         </button>
         <span style={{ fontFamily: "var(--font-mono)", width: 42, textAlign: "center" }}>
           {Math.round(zoom * 100)}%
         </span>
-        <button className="icon-btn" onClick={() => setZoom((z) => Math.min(1.8, Number((z + 0.1).toFixed(2))))}>
+        <button className="icon-btn" onClick={() => setZoom((z) => Math.min(2.0, Number((z + 0.1).toFixed(2))))}>
           <Plus size={13} />
         </button>
         <button className="icon-btn bordered" onClick={exportJsonCanvas} title="Export JSON Canvas 1.0">
           <Download size={13} /> .canvas
         </button>
       </div>
+
+      {linkFromId && (
+        <div
+          style={{
+            position: "absolute",
+            bottom: 16,
+            left: "50%",
+            transform: "translateX(-50%)",
+            zIndex: 25,
+            padding: "7px 14px",
+            borderRadius: 999,
+            background: "var(--accent)",
+            color: "var(--accent-fg)",
+            fontSize: 12,
+            fontWeight: 600,
+            boxShadow: "var(--shadow-md)",
+          }}
+        >
+          Click another card header to connect edge · Click background to cancel
+        </div>
+      )}
 
       {/* Transform Stage */}
       <div
@@ -202,22 +312,29 @@ export function InfiniteCanvas() {
             <div
               key={node.id}
               className="canvas-card"
-              style={{ left: node.x, top: node.y, width: node.w, minHeight: node.h }}
+              style={{
+                left: node.x,
+                top: node.y,
+                width: node.w,
+                minHeight: node.h,
+                borderColor: linkFromId === node.id ? "var(--accent)" : undefined,
+              }}
             >
               <div
                 onPointerDown={(e) => startCardDrag(e, node.id, node.x, node.y)}
                 style={{
-                  padding: "8px 12px",
+                  padding: "7px 10px",
                   borderBottom: "1px solid var(--border-subtle)",
                   background: "var(--bg-sidebar)",
                   display: "flex",
                   alignItems: "center",
                   justifyContent: "space-between",
-                  cursor: "grab",
+                  gap: 6,
+                  cursor: linkFromId ? "crosshair" : "grab",
                   fontSize: 12,
                 }}
               >
-                <span style={{ fontWeight: 600, display: "flex", alignItems: "center", gap: 6, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                <span style={{ fontWeight: 600, display: "flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
                   <span
                     style={{
                       width: 7,
@@ -227,26 +344,68 @@ export function InfiniteCanvas() {
                       flexShrink: 0,
                     }}
                   />
-                  {node.type === "note" ? srcNote?.title ?? "Missing Note" : node.title}
+                  {node.type === "note" ? (
+                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                      {srcNote?.title ?? "Note"}
+                    </span>
+                  ) : (
+                    <input
+                      type="text"
+                      value={node.title ?? "Sticky"}
+                      onChange={(e) => updateStickyTitle(node.id, e.target.value)}
+                      style={{
+                        background: "transparent",
+                        border: "none",
+                        fontWeight: 600,
+                        fontSize: 12,
+                        width: "100%",
+                        outline: "none",
+                      }}
+                    />
+                  )}
                 </span>
-                {node.type === "note" && node.noteId ? (
+                <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                  {node.type === "note" && node.noteId && (
+                    <button
+                      onClick={() => setActiveNote(node.noteId!, true)}
+                      style={{
+                        background: "none",
+                        border: "none",
+                        color: "var(--link)",
+                        fontSize: 11,
+                        cursor: "pointer",
+                      }}
+                    >
+                      Open
+                    </button>
+                  )}
                   <button
-                    onClick={() => setActiveNote(node.noteId!, true)}
+                    onClick={() => setLinkFromId(linkFromId === node.id ? null : node.id)}
+                    title="Connect edge from this card"
                     style={{
                       background: "none",
                       border: "none",
-                      color: "var(--link)",
-                      fontSize: 11,
+                      color: linkFromId === node.id ? "var(--accent)" : "var(--text-muted)",
                       cursor: "pointer",
+                      display: "inline-flex",
                     }}
                   >
-                    Open
+                    <Link2 size={12} />
                   </button>
-                ) : (
-                  <span style={{ fontSize: 10, color: "var(--text-muted)", textTransform: "uppercase" }}>
-                    Sticky
-                  </span>
-                )}
+                  <button
+                    onClick={() => deleteCanvasNode(node.id)}
+                    title="Remove card from canvas"
+                    style={{
+                      background: "none",
+                      border: "none",
+                      color: "var(--text-muted)",
+                      cursor: "pointer",
+                      display: "inline-flex",
+                    }}
+                  >
+                    <X size={12} />
+                  </button>
+                </div>
               </div>
 
               {node.type === "note" ? (

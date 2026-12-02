@@ -712,3 +712,149 @@ button, input, select, textarea {
   background: var(--accent-soft);
   color: var(--accent);
 }
+
+/* ============================================================================
+   Audit Hardening: Native Color Scheme, Title Input, Hit Zone & Android/Mobile
+   ============================================================================ */
+
+[data-theme="light"],
+[data-theme="warm-light"] {
+  color-scheme: light;
+}
+
+[data-theme="dark"],
+[data-theme="comfort-dark"] {
+  color-scheme: dark;
+}
+
+select option {
+  background: var(--bg-elevated);
+  color: var(--text-primary);
+}
+
+.lore-title-input {
+  width: 100%;
+  border: none;
+  background: transparent;
+  color: var(--text-primary);
+  font-family: inherit;
+  font-size: 1.9em;
+  font-weight: 650;
+  letter-spacing: -0.025em;
+  line-height: 1.24;
+  margin: 0 0 12px;
+  padding: 0;
+  outline: none;
+}
+
+/* Expanded left hit zone so moving cursor to + / ⋮⋮ never drops hover */
+.affine-editor-wrap {
+  position: relative;
+  min-height: 420px;
+  padding-left: 48px;
+  margin-left: -48px;
+}
+
+.affine-block-gutter {
+  left: 0;
+}
+
+.canvas-viewport {
+  touch-action: none;
+}
+
+.app-shell {
+  height: 100vh;
+  height: 100dvh;
+}
+
+.popover {
+  max-width: calc(100vw - 24px);
+}
+
+.drawer-backdrop {
+  display: none;
+}
+
+.mobile-bottom-nav {
+  display: none;
+}
+
+@media (max-width: 900px) {
+  .drawer-backdrop {
+    display: block;
+    position: fixed;
+    inset: 46px 0 0 0;
+    background: rgba(0, 0, 0, 0.42);
+    z-index: 35;
+  }
+  .sidebar {
+    position: fixed;
+    top: 46px;
+    bottom: 0;
+    left: 0;
+    z-index: 40;
+    box-shadow: var(--shadow-lg);
+  }
+  .inspector {
+    display: flex;
+    position: fixed;
+    top: 46px;
+    bottom: 0;
+    right: 0;
+    z-index: 40;
+    box-shadow: var(--shadow-lg);
+  }
+}
+
+@media (max-width: 768px) {
+  .mode-bar {
+    display: none;
+  }
+  .affine-editor-wrap {
+    padding-left: 0;
+    margin-left: 0;
+  }
+  .affine-block-gutter {
+    display: none;
+  }
+  .mobile-bottom-nav {
+    display: flex;
+    align-items: center;
+    justify-content: space-around;
+    height: 54px;
+    flex-shrink: 0;
+    background: var(--bg-sidebar);
+    border-top: 1px solid var(--border-subtle);
+    padding: 0 4px;
+    z-index: 30;
+  }
+  .mobile-nav-btn {
+    flex: 1;
+    height: 44px;
+    display: flex;
+    flex-direction: column;
+    align-items: center;
+    justify-content: center;
+    gap: 2px;
+    border: none;
+    border-radius: 8px;
+    background: transparent;
+    color: var(--text-secondary);
+    font-size: 10.5px;
+    font-weight: 500;
+    cursor: pointer;
+  }
+  .mobile-nav-btn.active {
+    color: var(--accent);
+    background: var(--accent-soft);
+  }
+}
+
+@media (max-width: 640px) {
+  .topbar-group > span:nth-child(n+3),
+  .topbar-group .icon-btn.bordered > span,
+  .topbar-group .icon-btn.bordered > kbd {
+    display: none;
+  }
+}
