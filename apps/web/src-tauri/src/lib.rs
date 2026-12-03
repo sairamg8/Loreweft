@@ -1,14 +1,85 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::Write;
-use std::path::Path;
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::UNIX_EPOCH;
 
 use loreweft_core::frontmatter::{NoteFrontmatter, ParsedNote};
 use loreweft_core::vault::Vault;
 use serde::{Deserialize, Serialize};
+use tauri::menu::{MenuBuilder, MenuItemBuilder};
+use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
+use tauri::{AppHandle, Manager, WindowEvent};
 
 mod oauth;
+
+static TRAY_READY: AtomicBool = AtomicBool::new(false);
+
+fn show_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let _ = win.unminimize();
+        let _ = win.show();
+        let _ = win.set_focus();
+    }
+}
+
+fn toggle_main_window(app: &AppHandle) {
+    if let Some(win) = app.get_webview_window("main") {
+        let visible = win.is_visible().unwrap_or(false);
+        let minimized = win.is_minimized().unwrap_or(false);
+        if visible && !minimized {
+            let _ = win.hide();
+        } else {
+            show_main_window(app);
+        }
+    }
+}
+
+#[cfg(unix)]
+fn instance_socket_path() -> Option<PathBuf> {
+    let home = std::env::var("HOME").ok()?;
+    let dir = PathBuf::from(home).join(".config").join("loreweft");
+    let _ = fs::create_dir_all(&dir);
+    Some(dir.join("instance.sock"))
+}
+
+#[cfg(unix)]
+enum InstanceRole {
+    Primary(Option<std::os::unix::net::UnixListener>),
+    SecondaryWoken,
+}
+
+/// Attempts to wake an already-running background Loreweft instance.
+/// Only exits early when an existing instance explicitly replies `LOREWEFT_ACK`.
+#[cfg(unix)]
+fn acquire_single_instance() -> InstanceRole {
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::time::Duration;
+
+    let sock_path = match instance_socket_path() {
+        Some(p) => p,
+        None => return InstanceRole::Primary(None),
+    };
+
+    if let Ok(mut stream) = UnixStream::connect(&sock_path) {
+        let _ = stream.set_read_timeout(Some(Duration::from_millis(600)));
+        if stream.write_all(b"LOREWEFT_SHOW\n").is_ok() {
+            let mut ack = [0u8; 32];
+            if let Ok(n) = stream.read(&mut ack) {
+                if std::str::from_utf8(&ack[..n]).unwrap_or("").starts_with("LOREWEFT_ACK") {
+                    return InstanceRole::SecondaryWoken;
+                }
+            }
+        }
+    }
+
+    if sock_path.exists() {
+        let _ = fs::remove_file(&sock_path);
+    }
+
+    InstanceRole::Primary(UnixListener::bind(&sock_path).ok())
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
@@ -157,8 +228,86 @@ fn vault_save_canvas(vault_path: String, canvas_json: String) -> Result<(), Stri
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
+    #[cfg(unix)]
+    let instance_listener = match acquire_single_instance() {
+        InstanceRole::Primary(listener) => listener,
+        InstanceRole::SecondaryWoken => return,
+    };
+
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .setup(move |app| {
+            #[cfg(unix)]
+            if let Some(listener) = instance_listener {
+                let app_handle = app.handle().clone();
+                std::thread::spawn(move || {
+                    for stream in listener.incoming().flatten() {
+                        let mut s = stream;
+                        let mut buf = [0u8; 32];
+                        if let Ok(n) = s.read(&mut buf) {
+                            if std::str::from_utf8(&buf[..n])
+                                .unwrap_or("")
+                                .starts_with("LOREWEFT_SHOW")
+                            {
+                                let _ = s.write_all(b"LOREWEFT_ACK\n");
+                                show_main_window(&app_handle);
+                            }
+                        }
+                    }
+                });
+            }
+
+            let show_item =
+                MenuItemBuilder::with_id("show", "Show / Hide Loreweft").build(app)?;
+            let quit_item = MenuItemBuilder::with_id("quit", "Quit Loreweft").build(app)?;
+            let menu = MenuBuilder::new(app)
+                .item(&show_item)
+                .separator()
+                .item(&quit_item)
+                .build()?;
+
+            let mut tray_builder = TrayIconBuilder::with_id("loreweft-tray")
+                .tooltip("Loreweft — Running in background")
+                .menu(&menu)
+                .show_menu_on_left_click(false)
+                .on_menu_event(|app, event| match event.id().as_ref() {
+                    "show" => toggle_main_window(app),
+                    "quit" => {
+                        #[cfg(unix)]
+                        if let Some(p) = instance_socket_path() {
+                            let _ = fs::remove_file(p);
+                        }
+                        app.exit(0);
+                    }
+                    _ => {}
+                })
+                .on_tray_icon_event(|tray, event| {
+                    if let TrayIconEvent::Click {
+                        button: MouseButton::Left,
+                        button_state: MouseButtonState::Up,
+                        ..
+                    } = event
+                    {
+                        toggle_main_window(tray.app_handle());
+                    }
+                });
+
+            if let Some(icon) = app.default_window_icon().cloned() {
+                tray_builder = tray_builder.icon(icon);
+            }
+            if tray_builder.build(app).is_ok() {
+                TRAY_READY.store(true, Ordering::SeqCst);
+            }
+            Ok(())
+        })
+        .on_window_event(|window, event| {
+            if let WindowEvent::CloseRequested { api, .. } = event {
+                if window.label() == "main" && TRAY_READY.load(Ordering::SeqCst) {
+                    api.prevent_close();
+                    let _ = window.hide();
+                }
+            }
+        })
         .invoke_handler(tauri::generate_handler![
             default_vault_path,
             vault_open,
