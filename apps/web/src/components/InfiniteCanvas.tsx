@@ -25,6 +25,7 @@ import {
   computeBounds,
   computeConnectorPath,
   computeSnap,
+  findFreeCanvasSpot,
   normalizeRect,
   pointNearNode,
   rectsIntersect,
@@ -182,24 +183,53 @@ export function InfiniteCanvas() {
     };
   }, [pan, zoom]);
 
-  // Spawn connected sibling (Quick Flow '+' or Mindmap Tab/Enter)
+  const ensureSpotVisible = useCallback(
+    (x: number, y: number, w: number, h: number) => {
+      const vp = viewportRef.current?.getBoundingClientRect();
+      if (!vp) return;
+      const sx = x * zoom + pan.x;
+      const sy = y * zoom + pan.y;
+      const sw = w * zoom;
+      const sh = h * zoom;
+      const pad = 80;
+      const outOfView =
+        sx < pad || sy < pad || sx + sw > vp.width - pad || sy + sh > vp.height - pad;
+      if (outOfView) {
+        setPan({
+          x: Math.round(vp.width / 2 - (x + w / 2) * zoom),
+          y: Math.round(vp.height / 2 - (y + h / 2) * zoom),
+        });
+      }
+    },
+    [pan, zoom]
+  );
+
+  // Spawn connected sibling (Quick Flow '+' or Mindmap Tab/Enter) without overlapping existing siblings
   const spawnConnectedNode = useCallback(
     (source: CanvasNode, dir: "right" | "bottom" | "left" | "top") => {
       const gap = 86;
       const w = source.type === "shape" ? source.w : 220;
       const h = source.type === "shape" ? source.h : 96;
-      const x =
+      const idealX =
         dir === "right"
           ? source.x + source.w + gap
           : dir === "left"
           ? source.x - w - gap
           : source.x;
-      const y =
+      const idealY =
         dir === "bottom"
           ? source.y + source.h + gap
           : dir === "top"
           ? source.y - h - gap
           : source.y;
+
+      const spot = findFreeCanvasSpot(
+        canvasNodes,
+        w,
+        h,
+        { x: idealX + w / 2, y: idealY + h / 2 },
+        { gap: 24 }
+      );
 
       const newId = addCanvasNode({
         type: "shape",
@@ -209,8 +239,8 @@ export function InfiniteCanvas() {
         strokeColor: source.strokeColor ?? "var(--accent)",
         strokeWidth: 2,
         text: "New Node",
-        x,
-        y,
+        x: spot.x,
+        y: spot.y,
         w,
         h,
       });
@@ -218,12 +248,19 @@ export function InfiniteCanvas() {
       setSelectedNodeIds([newId]);
       setSelectedEdgeId(null);
       setEditingNodeId(newId);
+      ensureSpotVisible(spot.x, spot.y, w, h);
     },
-    [addCanvasNode, addCanvasEdge, connectorRouting, renderStyle]
+    [canvasNodes, addCanvasNode, addCanvasEdge, connectorRouting, renderStyle, ensureSpotVisible]
   );
 
   const spawnMindmap = useCallback(() => {
     const c = viewportCenterWorld();
+    const mapW = 500;
+    const mapH = 290;
+    const spot = findFreeCanvasSpot(canvasNodes, mapW, mapH, c, { gap: 40 });
+    const rootX = spot.x;
+    const rootY = spot.y + 104;
+
     const rootId = addCanvasNode({
       type: "shape",
       shapeKind: "roundedRect",
@@ -232,8 +269,8 @@ export function InfiniteCanvas() {
       strokeColor: "#2f8f7b",
       strokeWidth: 2.5,
       text: "Central Topic",
-      x: c.x - 180,
-      y: c.y - 40,
+      x: rootX,
+      y: rootY,
       w: 190,
       h: 72,
     });
@@ -247,15 +284,16 @@ export function InfiniteCanvas() {
         strokeColor: "#4d8bc4",
         strokeWidth: 2,
         text: label,
-        x: c.x + 100,
-        y: c.y - 120 + i * 95,
-        w: 175,
-        h: 62,
+        x: rootX + 280,
+        y: spot.y + i * 98,
+        w: 185,
+        h: 64,
       });
       addCanvasEdge(rootId, bid, "", { routing: "curve", endMarker: "none" });
     });
     setSelectedNodeIds([rootId]);
-  }, [viewportCenterWorld, addCanvasNode, addCanvasEdge, renderStyle]);
+    ensureSpotVisible(spot.x, spot.y, mapW, mapH);
+  }, [canvasNodes, viewportCenterWorld, addCanvasNode, addCanvasEdge, renderStyle, ensureSpotVisible]);
 
   // Presentation mode jump
   useEffect(() => {
@@ -433,8 +471,10 @@ export function InfiniteCanvas() {
       else if (k === "f") setTool("frame");
       else if (k === "n") {
         const c = viewportCenterWorld();
-        const id = addStickyNode({ x: c.x - 130, y: c.y - 70 });
+        const spot = findFreeCanvasSpot(canvasNodes, 260, 140, c, { gap: 28 });
+        const id = addStickyNode(spot);
         setSelectedNodeIds([id]);
+        ensureSpotVisible(spot.x, spot.y, 260, 140);
       }
     };
 
@@ -1018,26 +1058,34 @@ export function InfiniteCanvas() {
           notes={notes}
           onAddNoteCard={(noteId) => {
             const c = viewportCenterWorld();
-            const id = addNoteCard(noteId, { x: c.x - 170, y: c.y - 110 });
+            const spot = findFreeCanvasSpot(canvasNodes, 340, 220, c, { gap: 32 });
+            const id = addNoteCard(noteId, spot);
             setSelectedNodeIds([id]);
+            ensureSpotVisible(spot.x, spot.y, 340, 220);
           }}
           onAddSticky={() => {
             const c = viewportCenterWorld();
-            const id = addStickyNode({ x: c.x - 130, y: c.y - 70 });
+            const spot = findFreeCanvasSpot(canvasNodes, 260, 140, c, { gap: 28 });
+            const id = addStickyNode(spot);
             setSelectedNodeIds([id]);
+            ensureSpotVisible(spot.x, spot.y, 260, 140);
           }}
           onAddFramePreset={(label, w, h) => {
-            const c = viewportCenterWorld();
+            const lastFrame = frames[frames.length - 1];
+            const spot = lastFrame
+              ? { x: Math.round(lastFrame.x + lastFrame.w + 80), y: Math.round(lastFrame.y) }
+              : findFreeCanvasSpot(canvasNodes, w, h, viewportCenterWorld(), { gap: 60, includeFrames: true });
             const id = addCanvasNode({
               type: "frame",
               title: `${label} #${frames.length + 1}`,
               presentationOrder: frames.length,
-              x: Math.round(c.x - w / 2),
-              y: Math.round(c.y - h / 2),
+              x: spot.x,
+              y: spot.y,
               w,
               h,
             });
             setSelectedNodeIds([id]);
+            ensureSpotVisible(spot.x, spot.y, w, h);
           }}
           onAddMindmap={spawnMindmap}
           frameCount={frames.length}
