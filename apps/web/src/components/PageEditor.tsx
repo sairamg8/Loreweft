@@ -104,6 +104,34 @@ export function PageEditor() {
   const editorWrapRef = useRef<HTMLDivElement>(null);
   const lastSyncedRef = useRef<{ id: string; body: string }>({ id: "", body: "" });
   const suppressSyncRef = useRef(false);
+  const wikiTouchRef = useRef<{ target: string; x: number; y: number } | null>(null);
+
+  const navigateToWikilink = useCallback(
+    (targetTitle: string) => {
+      const clean = targetTitle.trim();
+      if (!clean) return;
+      const existing = notesRef.current.find(
+        (n) => !n.trashedAt && n.title.toLowerCase() === clean.toLowerCase()
+      );
+      if (existing) {
+        setActiveNote(existing.id, true);
+      } else {
+        createNote("Projects", clean, true);
+      }
+    },
+    [setActiveNote, createNote]
+  );
+
+  const getWikilinkFromTarget = (target: EventTarget | null): string | null => {
+    if (!target) return null;
+    const node = target as Node;
+    const el =
+      node.nodeType === Node.TEXT_NODE
+        ? node.parentElement
+        : (node as HTMLElement | null);
+    const linkEl = el?.closest?.("[data-wikilink-target]") as HTMLElement | null;
+    return linkEl?.getAttribute("data-wikilink-target")?.trim() || null;
+  };
 
   const editor = useEditor({
     extensions: [
@@ -157,20 +185,44 @@ export function PageEditor() {
         void uploadHandlerRef.current(files);
         return true;
       },
+      handleDOMEvents: {
+        mousedown: (_view, event) => {
+          const target = getWikilinkFromTarget(event.target);
+          if (!target) return false;
+          // Prevent caret placement inside [[wikilink]] pill on click
+          event.preventDefault();
+          return true;
+        },
+        touchstart: (_view, event) => {
+          const target = getWikilinkFromTarget(event.target);
+          const touch = event.touches?.[0];
+          if (target && touch) {
+            wikiTouchRef.current = { target, x: touch.clientX, y: touch.clientY };
+          } else {
+            wikiTouchRef.current = null;
+          }
+          return false;
+        },
+        touchend: (view, event) => {
+          const pending = wikiTouchRef.current;
+          wikiTouchRef.current = null;
+          if (!pending) return false;
+          const touch = event.changedTouches?.[0];
+          if (touch && Math.hypot(touch.clientX - pending.x, touch.clientY - pending.y) > 12) {
+            return false;
+          }
+          event.preventDefault();
+          event.stopPropagation();
+          (view.dom as HTMLElement).blur();
+          navigateToWikilink(pending.target);
+          return true;
+        },
+      },
       handleClick: (_view, _pos, event) => {
-        const el = (event.target as HTMLElement | null)?.closest("[data-wikilink-target]") as HTMLElement | null;
-        if (!el) return false;
-        const targetTitle = el.getAttribute("data-wikilink-target")?.trim();
+        const targetTitle = getWikilinkFromTarget(event.target);
         if (!targetTitle) return false;
-
-        const existing = notesRef.current.find(
-          (n) => n.title.toLowerCase() === targetTitle.toLowerCase()
-        );
-        if (existing) {
-          setActiveNote(existing.id, true);
-        } else {
-          createNote("Projects", targetTitle, true);
-        }
+        event.preventDefault();
+        navigateToWikilink(targetTitle);
         return true;
       },
     },

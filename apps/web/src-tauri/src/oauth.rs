@@ -22,7 +22,10 @@ pub fn set_app_config_dir(dir: &Path) {
 
 const GOOGLE_AUTH_URI: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const GOOGLE_TOKEN_URI: &str = "https://oauth2.googleapis.com/token";
-const DRIVE_APPDATA_SCOPE: &str = "https://www.googleapis.com/auth/drive.appdata";
+const GOOGLE_DEVICE_URI: &str = "https://oauth2.googleapis.com/device/code";
+const DRIVE_DESKTOP_SCOPES: &str =
+    "https://www.googleapis.com/auth/drive.file https://www.googleapis.com/auth/drive.appdata";
+const DRIVE_DEVICE_SCOPE: &str = "https://www.googleapis.com/auth/drive.file";
 
 #[derive(Debug, Clone, Deserialize)]
 struct InstalledCreds {
@@ -67,17 +70,66 @@ pub struct GoogleOAuthStatusDto {
     pub expires_at_ms: Option<u64>,
 }
 
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceFlowStartDto {
+    pub device_code: String,
+    pub user_code: String,
+    pub verification_url: String,
+    pub expires_in: u64,
+    pub interval: u64,
+}
+
+#[derive(Debug, Clone, Serialize)]
+#[serde(rename_all = "camelCase")]
+pub struct DeviceFlowPollDto {
+    pub status: String, // "pending" | "slow_down" | "authorized" | "error"
+    pub access_token: Option<String>,
+    pub error: Option<String>,
+}
+
+#[derive(Debug, Clone, Deserialize)]
+struct DeviceCodeResponse {
+    #[serde(default)]
+    device_code: String,
+    #[serde(default)]
+    user_code: String,
+    #[serde(default)]
+    verification_url: String,
+    #[serde(default = "default_device_expires")]
+    expires_in: u64,
+    #[serde(default = "default_device_interval")]
+    interval: u64,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    error_description: Option<String>,
+}
+
 #[derive(Debug, Clone, Deserialize)]
 struct TokenEndpointResponse {
+    #[serde(default)]
     access_token: String,
     #[serde(default)]
     refresh_token: Option<String>,
     #[serde(default = "default_expires_in")]
     expires_in: u64,
+    #[serde(default)]
+    error: Option<String>,
+    #[serde(default)]
+    error_description: Option<String>,
 }
 
 fn default_expires_in() -> u64 {
     3600
+}
+
+fn default_device_expires() -> u64 {
+    1800
+}
+
+fn default_device_interval() -> u64 {
+    5
 }
 
 fn now_ms() -> u64 {
@@ -186,6 +238,27 @@ fn resolve_oauth_config() -> Option<OAuthClientConfig> {
             "~/.config/tessera-flow/google_oauth.json",
         ) {
             return Some(cfg);
+        }
+    }
+
+    // Compile-time embedded OAuth client from .env / ~/.config/tessera-flow/google_oauth.json
+    if let Some(cid) = option_env!("LOREWEFT_EMBEDDED_GOOGLE_CLIENT_ID") {
+        let cid = cid.trim().to_string();
+        if !cid.is_empty() {
+            let secret = option_env!("LOREWEFT_EMBEDDED_GOOGLE_CLIENT_SECRET")
+                .unwrap_or("")
+                .trim()
+                .to_string();
+            let token_uri = option_env!("LOREWEFT_EMBEDDED_GOOGLE_TOKEN_URI")
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or(GOOGLE_TOKEN_URI)
+                .to_string();
+            return Some(OAuthClientConfig {
+                client_id: cid,
+                client_secret: secret,
+                token_uri,
+                source: "built-in Google OAuth".to_string(),
+            });
         }
     }
 
@@ -442,7 +515,7 @@ pub async fn oauth_google_sign_in() -> Result<String, String> {
         GOOGLE_AUTH_URI,
         url_encode(&cfg.client_id),
         url_encode(&redirect_uri),
-        url_encode(DRIVE_APPDATA_SCOPE),
+        url_encode(DRIVE_DESKTOP_SCOPES),
         url_encode(&code_challenge),
         url_encode(&state)
     );
@@ -550,4 +623,139 @@ pub async fn oauth_google_access_token() -> Result<String, String> {
     save_tokens(&updated)?;
 
     Ok(updated.access_token)
+}
+
+#[tauri::command]
+pub async fn oauth_google_device_start() -> Result<DeviceFlowStartDto, String> {
+    let cfg = resolve_oauth_config().ok_or_else(|| {
+        "Google OAuth client is not configured.".to_string()
+    })?;
+
+    let client = reqwest::Client::new();
+    let res = client
+        .post(GOOGLE_DEVICE_URI)
+        .form(&[
+            ("client_id", cfg.client_id.as_str()),
+            ("scope", DRIVE_DEVICE_SCOPE),
+        ])
+        .send()
+        .await
+        .map_err(|e| format!("Failed to reach Google OAuth: {}", e))?;
+
+    let status = res.status();
+    let parsed: DeviceCodeResponse = res
+        .json()
+        .await
+        .map_err(|e| format!("Invalid Google OAuth response ({}): {}", status, e))?;
+
+    if !status.is_success() || parsed.device_code.is_empty() || parsed.user_code.is_empty() {
+        let msg = parsed
+            .error_description
+            .or(parsed.error)
+            .unwrap_or_else(|| format!("Google OAuth error (HTTP {})", status));
+        return Err(msg);
+    }
+
+    Ok(DeviceFlowStartDto {
+        device_code: parsed.device_code,
+        user_code: parsed.user_code,
+        verification_url: if parsed.verification_url.is_empty() {
+            "https://www.google.com/device".to_string()
+        } else {
+            parsed.verification_url
+        },
+        expires_in: parsed.expires_in,
+        interval: parsed.interval.max(3),
+    })
+}
+
+#[tauri::command]
+pub async fn oauth_google_device_poll(device_code: String) -> Result<DeviceFlowPollDto, String> {
+    let cfg = match resolve_oauth_config() {
+        Some(c) => c,
+        None => {
+            return Ok(DeviceFlowPollDto {
+                status: "error".to_string(),
+                access_token: None,
+                error: Some("Google OAuth credentials missing".to_string()),
+            });
+        }
+    };
+
+    let mut form: Vec<(&str, String)> = vec![
+        ("client_id", cfg.client_id.clone()),
+        ("device_code", device_code),
+        (
+            "grant_type",
+            "urn:ietf:params:oauth:grant-type:device_code".to_string(),
+        ),
+    ];
+    if !cfg.client_secret.is_empty() {
+        form.push(("client_secret", cfg.client_secret.clone()));
+    }
+
+    let client = reqwest::Client::new();
+    let res = match client.post(&cfg.token_uri).form(&form).send().await {
+        Ok(r) => r,
+        Err(_) => {
+            return Ok(DeviceFlowPollDto {
+                status: "pending".to_string(),
+                access_token: None,
+                error: None,
+            });
+        }
+    };
+
+    let status = res.status();
+    let tok: TokenEndpointResponse = match res.json().await {
+        Ok(t) => t,
+        Err(_) => {
+            return Ok(DeviceFlowPollDto {
+                status: "pending".to_string(),
+                access_token: None,
+                error: None,
+            });
+        }
+    };
+
+    if !status.is_success() || tok.access_token.is_empty() {
+        let code = tok.error.as_deref().unwrap_or("");
+        if code == "authorization_pending" || code.is_empty() && status.is_server_error() {
+            return Ok(DeviceFlowPollDto {
+                status: "pending".to_string(),
+                access_token: None,
+                error: None,
+            });
+        }
+        if code == "slow_down" {
+            return Ok(DeviceFlowPollDto {
+                status: "slow_down".to_string(),
+                access_token: None,
+                error: None,
+            });
+        }
+        return Ok(DeviceFlowPollDto {
+            status: "error".to_string(),
+            access_token: None,
+            error: Some(
+                tok.error_description
+                    .or(tok.error)
+                    .unwrap_or_else(|| format!("Authorization failed ({})", status)),
+            ),
+        });
+    }
+
+    let existing_refresh = load_tokens().and_then(|t| t.refresh_token);
+    let stored = StoredTokens {
+        access_token: tok.access_token.clone(),
+        refresh_token: tok.refresh_token.or(existing_refresh),
+        expires_at_ms: now_ms() + tok.expires_in.saturating_mul(1000),
+    };
+    save_tokens(&stored)?;
+
+    Ok(DeviceFlowPollDto {
+        status: "authorized".to_string(),
+        access_token: Some(stored.access_token),
+        error: None,
+    })
 }

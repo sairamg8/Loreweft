@@ -113,22 +113,82 @@ export async function decryptVaultPayload<T>(
   return JSON.parse(new TextDecoder().decode(plainBytes)) as T;
 }
 
-async function findDriveFileByName(
+async function ensureDriveSyncFolderId(accessToken: string): Promise<string | null> {
+  const q = encodeURIComponent(
+    "name='Loreweft Sync' and mimeType='application/vnd.google-apps.folder' and trashed=false"
+  );
+  const res = await fetch(`${DRIVE_FILES_API}?spaces=drive&q=${q}&fields=files(id)`, {
+    headers: { Authorization: `Bearer ${accessToken}` },
+  });
+  if (res.status === 403 || res.status === 401) return null;
+  if (!res.ok) throw new Error(`Drive folder lookup failed (${res.status})`);
+  const data = (await res.json()) as { files?: Array<{ id: string }> };
+  if (data.files?.[0]?.id) return data.files[0].id;
+
+  const createRes = await fetch(`${DRIVE_FILES_API}?fields=id`, {
+    method: "POST",
+    headers: {
+      Authorization: `Bearer ${accessToken}`,
+      "Content-Type": "application/json",
+    },
+    body: JSON.stringify({
+      name: "Loreweft Sync",
+      mimeType: "application/vnd.google-apps.folder",
+    }),
+  });
+  if (!createRes.ok) return null;
+  const created = (await createRes.json()) as { id: string };
+  return created.id;
+}
+
+async function findDriveFileLocation(
   accessToken: string,
   filename: string
-): Promise<string | null> {
-  const q = encodeURIComponent(
+): Promise<{ fileId: string | null; useAppData: boolean; parentFolderId: string | null }> {
+  const qDrive = encodeURIComponent(`name='${filename}' and trashed=false`);
+  const driveRes = await fetch(
+    `${DRIVE_FILES_API}?spaces=drive&q=${qDrive}&orderBy=modifiedTime desc&fields=files(id,modifiedTime)`,
+    { headers: { Authorization: `Bearer ${accessToken}` } }
+  );
+
+  if (driveRes.ok) {
+    const data = (await driveRes.json()) as { files?: Array<{ id: string }> };
+    if (data.files?.[0]?.id) {
+      return { fileId: data.files[0].id, useAppData: false, parentFolderId: null };
+    }
+    // Check legacy appDataFolder in case an earlier Desktop snapshot exists there
+    const qApp = encodeURIComponent(
+      `name='${filename}' and 'appDataFolder' in parents and trashed=false`
+    );
+    const appRes = await fetch(
+      `${DRIVE_FILES_API}?spaces=appDataFolder&q=${qApp}&fields=files(id,modifiedTime)`,
+      { headers: { Authorization: `Bearer ${accessToken}` } }
+    );
+    if (appRes.ok) {
+      const appData = (await appRes.json()) as { files?: Array<{ id: string }> };
+      if (appData.files?.[0]?.id) {
+        return { fileId: appData.files[0].id, useAppData: true, parentFolderId: "appDataFolder" };
+      }
+    }
+    const folderId = await ensureDriveSyncFolderId(accessToken);
+    return { fileId: null, useAppData: !folderId, parentFolderId: folderId };
+  }
+
+  // Fallback to appDataFolder if token only carries drive.appdata
+  const qApp = encodeURIComponent(
     `name='${filename}' and 'appDataFolder' in parents and trashed=false`
   );
-  const res = await fetch(
-    `${DRIVE_FILES_API}?spaces=appDataFolder&q=${q}&fields=files(id,modifiedTime)`,
-    {
-      headers: { Authorization: `Bearer ${accessToken}` },
-    }
+  const appRes = await fetch(
+    `${DRIVE_FILES_API}?spaces=appDataFolder&q=${qApp}&fields=files(id,modifiedTime)`,
+    { headers: { Authorization: `Bearer ${accessToken}` } }
   );
-  if (!res.ok) throw new Error(`Drive lookup failed (${res.status})`);
-  const data = (await res.json()) as { files?: Array<{ id: string }> };
-  return data.files?.[0]?.id ?? null;
+  if (!appRes.ok) throw new Error(`Drive lookup failed (${appRes.status})`);
+  const appData = (await appRes.json()) as { files?: Array<{ id: string }> };
+  return {
+    fileId: appData.files?.[0]?.id ?? null,
+    useAppData: true,
+    parentFolderId: "appDataFolder",
+  };
 }
 
 async function upsertDriveJsonFile(
@@ -136,10 +196,10 @@ async function upsertDriveJsonFile(
   filename: string,
   jsonBody: string
 ): Promise<{ fileId: string }> {
-  const existingId = await findDriveFileByName(accessToken, filename);
+  const loc = await findDriveFileLocation(accessToken, filename);
 
-  if (existingId) {
-    const res = await fetch(`${DRIVE_UPLOAD_API}/${existingId}?uploadType=media`, {
+  if (loc.fileId) {
+    const res = await fetch(`${DRIVE_UPLOAD_API}/${loc.fileId}?uploadType=media`, {
       method: "PATCH",
       headers: {
         Authorization: `Bearer ${accessToken}`,
@@ -148,13 +208,18 @@ async function upsertDriveJsonFile(
       body: jsonBody,
     });
     if (!res.ok) throw new Error(`Drive update failed (${res.status})`);
-    return { fileId: existingId };
+    return { fileId: loc.fileId };
   }
 
   const boundary = "loreweft_e2ee_boundary";
+  const parents = loc.useAppData
+    ? ["appDataFolder"]
+    : loc.parentFolderId
+    ? [loc.parentFolderId]
+    : undefined;
   const metadata = JSON.stringify({
     name: filename,
-    parents: ["appDataFolder"],
+    ...(parents ? { parents } : {}),
   });
   const multipart =
     `--${boundary}\r\nContent-Type: application/json; charset=UTF-8\r\n\r\n${metadata}\r\n` +
@@ -175,7 +240,7 @@ async function upsertDriveJsonFile(
 }
 
 /**
- * Pushes an E2EE-encrypted workspace snapshot envelope to Google Drive `appDataFolder`.
+ * Pushes an E2EE-encrypted workspace snapshot envelope to Google Drive.
  */
 export async function pushEncryptedVaultToDrive(
   accessToken: string,
@@ -187,7 +252,7 @@ export async function pushEncryptedVaultToDrive(
 }
 
 /**
- * Pulls and decrypts a workspace snapshot from Google Drive `appDataFolder`
+ * Pulls and decrypts a workspace snapshot from Google Drive
  * (with automatic fallback to legacy single-vault filename for smooth upgrades).
  */
 export async function pullEncryptedVaultFromDrive<T>(
@@ -196,13 +261,13 @@ export async function pullEncryptedVaultFromDrive<T>(
   workspaceId = "default"
 ): Promise<T | null> {
   const primaryName = getWorkspaceSnapshotFilename(workspaceId);
-  let fileId = await findDriveFileByName(accessToken, primaryName);
-  if (!fileId && workspaceId === "ws_default") {
-    fileId = await findDriveFileByName(accessToken, LEGACY_SNAPSHOT_FILENAME);
+  let loc = await findDriveFileLocation(accessToken, primaryName);
+  if (!loc.fileId && workspaceId === "ws_default") {
+    loc = await findDriveFileLocation(accessToken, LEGACY_SNAPSHOT_FILENAME);
   }
-  if (!fileId) return null;
+  if (!loc.fileId) return null;
 
-  const res = await fetch(`${DRIVE_FILES_API}/${fileId}?alt=media`, {
+  const res = await fetch(`${DRIVE_FILES_API}/${loc.fileId}?alt=media`, {
     headers: { Authorization: `Bearer ${accessToken}` },
   });
   if (!res.ok) throw new Error(`Drive download failed (${res.status})`);
@@ -212,7 +277,7 @@ export async function pullEncryptedVaultFromDrive<T>(
 
 /**
  * Uploads a content-addressed encrypted binary blob (`loreweft-blob-<sha256>.enc`)
- * if it does not already exist in Drive `appDataFolder` (deduplicated).
+ * if it does not already exist in Google Drive (deduplicated).
  */
 export async function pushEncryptedBlobToDrive(
   accessToken: string,
@@ -221,8 +286,8 @@ export async function pushEncryptedBlobToDrive(
   passphrase: string
 ): Promise<{ skipped: boolean }> {
   const filename = getEncryptedBlobFilename(hash);
-  const existing = await findDriveFileByName(accessToken, filename);
-  if (existing) {
+  const existing = await findDriveFileLocation(accessToken, filename);
+  if (existing.fileId) {
     return { skipped: true };
   }
   const envelope = await encryptBytesPayload(bytes, passphrase);
@@ -231,7 +296,7 @@ export async function pushEncryptedBlobToDrive(
 }
 
 /**
- * Downloads and decrypts a content-addressed binary blob from Drive `appDataFolder`.
+ * Downloads and decrypts a content-addressed binary blob from Google Drive.
  */
 export async function pullEncryptedBlobFromDrive(
   accessToken: string,
@@ -239,9 +304,9 @@ export async function pullEncryptedBlobFromDrive(
   passphrase: string
 ): Promise<Uint8Array | null> {
   const filename = getEncryptedBlobFilename(hash);
-  const fileId = await findDriveFileByName(accessToken, filename);
-  if (!fileId) return null;
-  const res = await fetch(`${DRIVE_FILES_API}/${fileId}?alt=media`, {
+  const loc = await findDriveFileLocation(accessToken, filename);
+  if (!loc.fileId) return null;
+  const res = await fetch(`${DRIVE_FILES_API}/${loc.fileId}?alt=media`, {
     headers: { Authorization: `Bearer ${accessToken}` },
   });
   if (!res.ok) throw new Error(`Drive blob download failed (${res.status})`);

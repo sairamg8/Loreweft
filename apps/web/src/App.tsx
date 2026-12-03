@@ -10,6 +10,7 @@ import { RightInspector } from "./components/RightInspector";
 import { Sidebar } from "./components/Sidebar";
 import { SyncModal } from "./components/SyncModal";
 import { TopBar } from "./components/TopBar";
+import { syncAndroidSystemBarTheme } from "./lib/nativeVault";
 import { FONT_PRESET_MAP, useVaultStore } from "./store/useVaultStore";
 import type { WorkspaceMode } from "./types/vault";
 
@@ -43,9 +44,10 @@ export function App() {
     void initWorkspaces();
   }, [initWorkspaces]);
 
-  // Sync active theme (light | warm-light | dark | comfort-dark) to root HTML
+  // Sync active theme (light | warm-light | dark | comfort-dark) to root HTML + Android system bars
   useEffect(() => {
     document.documentElement.setAttribute("data-theme", theme);
+    syncAndroidSystemBarTheme(theme);
   }, [theme]);
 
   // Sync smooth typography variables to root CSS

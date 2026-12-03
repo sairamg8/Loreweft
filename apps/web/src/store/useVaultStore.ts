@@ -700,11 +700,12 @@ export const useVaultStore = create<VaultStore>()(
 
             let registry = diskRegistry;
             if (registry.length === 0) {
+              const rawName = defaultPath.split(/[\\/]/).filter(Boolean).pop() || "Personal Lore";
               const initial: WorkspaceRecord = {
                 ...DEFAULT_WORKSPACE,
                 storageKind: "local-folder",
                 path: defaultPath,
-                name: defaultPath.split(/[\\/]/).filter(Boolean).pop() || "Personal Lore",
+                name: rawName.toLowerCase() === "default" ? "Personal Lore" : rawName,
               };
               registry = await upsertDesktopWorkspace(initial);
             }

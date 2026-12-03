@@ -148,231 +148,146 @@ export function CanvasToolDock({
 
   return (
     <>
-      {/* Top-Left Multi-Canvas Board Switcher */}
-      <div
-        className="canvas-toolbar"
-        style={{
-          position: "absolute",
-          top: 12,
-          left: 12,
-          zIndex: 25,
-          display: "flex",
-          alignItems: "center",
-          gap: 6,
-          padding: "5px 8px",
-          borderRadius: 10,
-          background: "var(--bg-elevated)",
-          border: "1px solid var(--border-subtle)",
-          boxShadow: "var(--shadow-md)",
-          fontSize: 12,
-        }}
-      >
-        <select
-          value={activeBoardId}
-          onChange={(e) => onSwitchBoard(e.target.value)}
-          style={{
-            background: "transparent",
-            border: "none",
-            fontWeight: 600,
-            fontSize: 12.5,
-            outline: "none",
-            cursor: "pointer",
-            maxWidth: 160,
-          }}
-        >
-          {boards.map((b) => (
-            <option key={b.id} value={b.id}>
-              {b.name}
-            </option>
-          ))}
-        </select>
-        <button className="icon-btn" onClick={onCreateBoard} title="New Canvas Board">
-          <Plus size={13} />
-        </button>
-        {boards.length > 1 && (
+      {/* Responsive Top Canvas Bars (wrap cleanly on mobile without overlapping) */}
+      <div className="canvas-top-wrap">
+        {/* Top-Left Multi-Canvas Board Switcher */}
+        <div className="canvas-toolbar canvas-top-pill">
+          <select
+            value={activeBoardId}
+            onChange={(e) => onSwitchBoard(e.target.value)}
+            style={{
+              background: "transparent",
+              border: "none",
+              fontWeight: 600,
+              fontSize: 12.5,
+              outline: "none",
+              cursor: "pointer",
+              maxWidth: 130,
+            }}
+          >
+            {boards.map((b) => (
+              <option key={b.id} value={b.id}>
+                {b.name}
+              </option>
+            ))}
+          </select>
+          <button className="icon-btn" onClick={onCreateBoard} title="New Canvas Board">
+            <Plus size={13} />
+          </button>
+          {boards.length > 1 && (
+            <button
+              className="icon-btn"
+              onClick={() => onDeleteBoard(activeBoardId)}
+              title="Delete Current Board"
+            >
+              <Trash2 size={12} />
+            </button>
+          )}
+        </div>
+
+        {/* Top-Right Viewport, Undo/Redo, Present & Export */}
+        <div className="canvas-toolbar canvas-top-pill">
+          <button className="icon-btn" disabled={!canUndo} onClick={onUndo} title="Undo (Ctrl/⌘Z)">
+            <Undo2 size={14} style={{ opacity: canUndo ? 1 : 0.35 }} />
+          </button>
+          <button className="icon-btn" disabled={!canRedo} onClick={onRedo} title="Redo (Ctrl/⌘Shift+Z)">
+            <Redo2 size={14} style={{ opacity: canRedo ? 1 : 0.35 }} />
+          </button>
+          <span style={{ width: 1, height: 16, background: "var(--border-subtle)", margin: "0 2px" }} />
+          <button className="icon-btn" onClick={onZoomOut} title="Zoom Out (Ctrl/⌘-)">
+            <Minus size={13} />
+          </button>
           <button
             className="icon-btn"
-            onClick={() => onDeleteBoard(activeBoardId)}
-            title="Delete Current Board"
+            onClick={onZoomReset}
+            title="Reset to 100% (Alt+0)"
+            style={{ fontFamily: "var(--font-mono)", fontSize: 11.5, minWidth: 42 }}
           >
-            <Trash2 size={12} />
+            {Math.round(zoom * 100)}%
           </button>
-        )}
-      </div>
+          <button className="icon-btn" onClick={onZoomIn} title="Zoom In (Ctrl/⌘+)">
+            <Plus size={13} />
+          </button>
+          <button className="icon-btn" onClick={onFitScreen} title="Fit to Screen (Alt+1)">
+            <Maximize2 size={13} />
+          </button>
 
-      {/* Top-Right Viewport, Undo/Redo, Present & Export */}
-      <div
-        className="canvas-toolbar"
-        style={{
-          position: "absolute",
-          top: 12,
-          right: 12,
-          zIndex: 25,
-          display: "flex",
-          alignItems: "center",
-          gap: 4,
-          padding: "5px 8px",
-          borderRadius: 10,
-          background: "var(--bg-elevated)",
-          border: "1px solid var(--border-subtle)",
-          boxShadow: "var(--shadow-md)",
-          fontSize: 12,
-        }}
-      >
-        <button className="icon-btn" disabled={!canUndo} onClick={onUndo} title="Undo (Ctrl/⌘Z)">
-          <Undo2 size={14} style={{ opacity: canUndo ? 1 : 0.35 }} />
-        </button>
-        <button className="icon-btn" disabled={!canRedo} onClick={onRedo} title="Redo (Ctrl/⌘Shift+Z)">
-          <Redo2 size={14} style={{ opacity: canRedo ? 1 : 0.35 }} />
-        </button>
-        <span style={{ width: 1, height: 16, background: "var(--border-subtle)", margin: "0 2px" }} />
-        <button className="icon-btn" onClick={onZoomOut} title="Zoom Out (Ctrl/⌘-)">
-          <Minus size={13} />
-        </button>
-        <button
-          className="icon-btn"
-          onClick={onZoomReset}
-          title="Reset to 100% (Alt+0)"
-          style={{ fontFamily: "var(--font-mono)", fontSize: 11.5, minWidth: 44 }}
-        >
-          {Math.round(zoom * 100)}%
-        </button>
-        <button className="icon-btn" onClick={onZoomIn} title="Zoom In (Ctrl/⌘+)">
-          <Plus size={13} />
-        </button>
-        <button className="icon-btn" onClick={onFitScreen} title="Fit to Screen (Alt+1)">
-          <Maximize2 size={13} />
-        </button>
+          {frameCount > 0 && (
+            <>
+              <span style={{ width: 1, height: 16, background: "var(--border-subtle)", margin: "0 2px" }} />
+              <button
+                className="icon-btn bordered"
+                onClick={onStartPresentation}
+                title={`Present ${frameCount} Frame(s)`}
+                style={{ color: "var(--accent)", borderColor: "var(--accent)" }}
+              >
+                <Play size={12} /> Present
+              </button>
+            </>
+          )}
 
-        {frameCount > 0 && (
-          <>
-            <span style={{ width: 1, height: 16, background: "var(--border-subtle)", margin: "0 2px" }} />
+          <div style={{ position: "relative" }}>
             <button
               className="icon-btn bordered"
-              onClick={onStartPresentation}
-              title={`Present ${frameCount} Frame(s)`}
-              style={{ color: "var(--accent)", borderColor: "var(--accent)" }}
+              onClick={() => toggleMenu("export")}
+              title="Export Canvas (.canvas, PNG, SVG)"
             >
-              <Play size={12} /> Present
+              <Download size={13} /> Export
             </button>
-          </>
-        )}
-
-        <div style={{ position: "relative" }}>
-          <button
-            className="icon-btn bordered"
-            onClick={() => toggleMenu("export")}
-            title="Export Canvas (.canvas, PNG, SVG)"
-          >
-            <Download size={13} /> Export
-          </button>
-          {openMenu === "export" && (
-            <div
-              className="affine-floating-menu"
-              style={{ position: "absolute", top: 34, right: 0, width: 185, padding: 5, zIndex: 50 }}
-            >
-              <button
-                className="affine-menu-item"
-                onClick={() => {
-                  onExportCanvas();
-                  setOpenMenu(null);
-                }}
+            {openMenu === "export" && (
+              <div
+                className="affine-floating-menu"
+                style={{ position: "absolute", top: 34, right: 0, width: 185, padding: 5, zIndex: 50 }}
               >
-                <Download size={13} /> JSON Canvas (.canvas)
-              </button>
-              <button
-                className="affine-menu-item"
-                onClick={() => {
-                  onExportSvg();
-                  setOpenMenu(null);
-                }}
-              >
-                <ImageIcon size={13} /> Export SVG Vector
-              </button>
-              <button
-                className="affine-menu-item"
-                onClick={() => {
-                  onExportPng();
-                  setOpenMenu(null);
-                }}
-              >
-                <ImageIcon size={13} /> Export PNG Image
-              </button>
-            </div>
-          )}
+                <button
+                  className="affine-menu-item"
+                  onClick={() => {
+                    onExportCanvas();
+                    setOpenMenu(null);
+                  }}
+                >
+                  <Download size={13} /> JSON Canvas (.canvas)
+                </button>
+                <button
+                  className="affine-menu-item"
+                  onClick={() => {
+                    onExportSvg();
+                    setOpenMenu(null);
+                  }}
+                >
+                  <ImageIcon size={13} /> Export SVG Vector
+                </button>
+                <button
+                  className="affine-menu-item"
+                  onClick={() => {
+                    onExportPng();
+                    setOpenMenu(null);
+                  }}
+                >
+                  <ImageIcon size={13} /> Export PNG Image
+                </button>
+              </div>
+            )}
+          </div>
         </div>
       </div>
 
-      {/* Bottom Floating AFFiNE-Style Tool Dock */}
-      <div
-        className="canvas-toolbar"
-        style={{
-          position: "absolute",
-          bottom: 16,
-          left: "50%",
-          transform: "translateX(-50%)",
-          zIndex: 26,
-          display: "flex",
-          alignItems: "center",
-          gap: 3,
-          padding: "6px 8px",
-          borderRadius: 13,
-          background: "var(--bg-elevated)",
-          border: "1px solid var(--border-subtle)",
-          boxShadow: "var(--shadow-lg)",
-          maxWidth: "calc(100vw - 24px)",
-        }}
-      >
-        {/* Select & Hand */}
-        <button
-          className={`icon-btn ${tool === "select" ? "active" : ""}`}
-          onClick={() => {
-            setTool("select");
-            setOpenMenu(null);
+      {/* Active Bottom Dock Submenu (rendered outside scrollable dock so it is never clipped) */}
+      {openMenu && openMenu !== "export" && (
+        <div
+          className="affine-floating-menu"
+          style={{
+            position: "absolute",
+            bottom: 66,
+            left: "50%",
+            transform: "translateX(-50%)",
+            zIndex: 35,
+            maxWidth: "calc(100vw - 24px)",
+            padding: 8,
           }}
-          title="Select & Marquee (V)"
         >
-          <MousePointer2 size={15} />
-        </button>
-        <button
-          className={`icon-btn ${tool === "pan" ? "active" : ""}`}
-          onClick={() => {
-            setTool("pan");
-            setOpenMenu(null);
-          }}
-          title="Hand / Pan (H or hold Space)"
-        >
-          <Hand size={15} />
-        </button>
-
-        <span style={{ width: 1, height: 18, background: "var(--border-subtle)", margin: "0 3px" }} />
-
-        {/* Shapes */}
-        <div style={{ position: "relative" }}>
-          <button
-            className={`icon-btn ${tool === "shape" ? "active" : ""}`}
-            onClick={() => {
-              setTool("shape");
-              toggleMenu("shape");
-            }}
-            title="Shape Tool (S) — drag on canvas to create"
-          >
-            <Square size={15} />
-          </button>
           {openMenu === "shape" && (
-            <div
-              className="affine-floating-menu"
-              style={{
-                position: "absolute",
-                bottom: 44,
-                left: "50%",
-                transform: "translateX(-50%)",
-                width: 240,
-                padding: 8,
-                display: "grid",
-                gap: 8,
-              }}
-            >
+            <div style={{ width: 224, display: "grid", gap: 8 }}>
               <div style={{ display: "flex", gap: 4, justifyContent: "space-between" }}>
                 {(
                   [
@@ -415,34 +330,9 @@ export function CanvasToolDock({
               </div>
             </div>
           )}
-        </div>
 
-        {/* Connectors */}
-        <div style={{ position: "relative" }}>
-          <button
-            className={`icon-btn ${tool === "connector" ? "active" : ""}`}
-            onClick={() => {
-              setTool("connector");
-              toggleMenu("connector");
-            }}
-            title="Connector Tool (C) — click two nodes to connect"
-          >
-            <Waypoints size={15} />
-          </button>
           {openMenu === "connector" && (
-            <div
-              className="affine-floating-menu"
-              style={{
-                position: "absolute",
-                bottom: 44,
-                left: "50%",
-                transform: "translateX(-50%)",
-                width: 220,
-                padding: 8,
-                display: "flex",
-                gap: 4,
-              }}
-            >
+            <div style={{ width: 210, display: "flex", gap: 4 }}>
               {(["curve", "elbowed", "straight"] as const).map((r) => (
                 <button
                   key={r}
@@ -459,34 +349,9 @@ export function CanvasToolDock({
               ))}
             </div>
           )}
-        </div>
 
-        {/* Pen, Highlighter, Eraser */}
-        <div style={{ position: "relative" }}>
-          <button
-            className={`icon-btn ${tool === "pen" ? "active" : ""}`}
-            onClick={() => {
-              setTool("pen");
-              toggleMenu("pen");
-            }}
-            title="Freehand Pen (P)"
-          >
-            <PenTool size={15} />
-          </button>
           {openMenu === "pen" && (
-            <div
-              className="affine-floating-menu"
-              style={{
-                position: "absolute",
-                bottom: 44,
-                left: "50%",
-                transform: "translateX(-50%)",
-                width: 230,
-                padding: 10,
-                display: "grid",
-                gap: 8,
-              }}
-            >
+            <div style={{ width: 220, display: "grid", gap: 8 }}>
               <div style={{ display: "flex", gap: 6, flexWrap: "wrap" }}>
                 {CANVAS_PALETTE.slice(1).map((c) => (
                   <button
@@ -518,67 +383,9 @@ export function CanvasToolDock({
               </label>
             </div>
           )}
-        </div>
 
-        <button
-          className={`icon-btn ${tool === "highlighter" ? "active" : ""}`}
-          onClick={() => {
-            setTool("highlighter");
-            setOpenMenu(null);
-          }}
-          title="Highlighter (Shift+P)"
-        >
-          <Highlighter size={15} />
-        </button>
-
-        <button
-          className={`icon-btn ${tool === "eraser" ? "active" : ""}`}
-          onClick={() => {
-            setTool("eraser");
-            setOpenMenu(null);
-          }}
-          title="Object Eraser (E) — drag over strokes/shapes to erase"
-        >
-          <Eraser size={15} />
-        </button>
-
-        <span style={{ width: 1, height: 18, background: "var(--border-subtle)", margin: "0 3px" }} />
-
-        {/* Text */}
-        <button
-          className={`icon-btn ${tool === "text" ? "active" : ""}`}
-          onClick={() => {
-            setTool("text");
-            setOpenMenu(null);
-          }}
-          title="Standalone Text (T) — click canvas to type"
-        >
-          <Type size={15} />
-        </button>
-
-        {/* Note Card & Sticky */}
-        <div style={{ position: "relative" }}>
-          <button
-            className="icon-btn"
-            onClick={() => toggleMenu("note")}
-            title="Insert Live Note Card or Sticky (N)"
-          >
-            <FilePlus2 size={15} />
-          </button>
           {openMenu === "note" && (
-            <div
-              className="affine-floating-menu"
-              style={{
-                position: "absolute",
-                bottom: 44,
-                left: "50%",
-                transform: "translateX(-50%)",
-                width: 240,
-                maxHeight: 260,
-                overflowY: "auto",
-                padding: 6,
-              }}
-            >
+            <div style={{ width: 230, maxHeight: 240, overflowY: "auto", display: "grid", gap: 2 }}>
               <button
                 className="affine-menu-item"
                 onClick={() => {
@@ -609,32 +416,9 @@ export function CanvasToolDock({
               ))}
             </div>
           )}
-        </div>
 
-        {/* Frame / Slide */}
-        <div style={{ position: "relative" }}>
-          <button
-            className={`icon-btn ${tool === "frame" ? "active" : ""}`}
-            onClick={() => {
-              setTool("frame");
-              toggleMenu("frame");
-            }}
-            title="Frame / Slide (F)"
-          >
-            <Frame size={15} />
-          </button>
           {openMenu === "frame" && (
-            <div
-              className="affine-floating-menu"
-              style={{
-                position: "absolute",
-                bottom: 44,
-                left: "50%",
-                transform: "translateX(-50%)",
-                width: 195,
-                padding: 6,
-              }}
-            >
+            <div style={{ width: 195, display: "grid", gap: 2 }}>
               <div style={{ fontSize: 10.5, fontWeight: 600, color: "var(--text-muted)", padding: "2px 8px" }}>
                 SLIDE FRAME PRESETS
               </div>
@@ -657,6 +441,145 @@ export function CanvasToolDock({
             </div>
           )}
         </div>
+      )}
+
+      {/* Bottom Floating AFFiNE-Style Tool Dock */}
+      <div
+        className="canvas-toolbar canvas-bottom-dock"
+        style={{
+          position: "absolute",
+          bottom: 14,
+          left: "50%",
+          transform: "translateX(-50%)",
+          zIndex: 26,
+          display: "flex",
+          alignItems: "center",
+          gap: 3,
+          padding: "5px 8px",
+          borderRadius: 13,
+          background: "var(--bg-elevated)",
+          border: "1px solid var(--border-subtle)",
+          boxShadow: "var(--shadow-lg)",
+          maxWidth: "calc(100vw - 20px)",
+          overflowX: "auto",
+        }}
+      >
+        {/* Select & Hand */}
+        <button
+          className={`icon-btn ${tool === "select" ? "active" : ""}`}
+          onClick={() => {
+            setTool("select");
+            setOpenMenu(null);
+          }}
+          title="Select & Marquee (V)"
+        >
+          <MousePointer2 size={15} />
+        </button>
+        <button
+          className={`icon-btn ${tool === "pan" ? "active" : ""}`}
+          onClick={() => {
+            setTool("pan");
+            setOpenMenu(null);
+          }}
+          title="Hand / Pan (H or hold Space)"
+        >
+          <Hand size={15} />
+        </button>
+
+        <span style={{ width: 1, height: 18, background: "var(--border-subtle)", margin: "0 3px", flexShrink: 0 }} />
+
+        {/* Shapes */}
+        <button
+          className={`icon-btn ${tool === "shape" ? "active" : ""}`}
+          onClick={() => {
+            setTool("shape");
+            toggleMenu("shape");
+          }}
+          title="Shape Tool (S) — drag on canvas to create"
+        >
+          <Square size={15} />
+        </button>
+
+        {/* Connectors */}
+        <button
+          className={`icon-btn ${tool === "connector" ? "active" : ""}`}
+          onClick={() => {
+            setTool("connector");
+            toggleMenu("connector");
+          }}
+          title="Connector Tool (C) — click two nodes to connect"
+        >
+          <Waypoints size={15} />
+        </button>
+
+        {/* Pen, Highlighter, Eraser */}
+        <button
+          className={`icon-btn ${tool === "pen" ? "active" : ""}`}
+          onClick={() => {
+            setTool("pen");
+            toggleMenu("pen");
+          }}
+          title="Freehand Pen (P)"
+        >
+          <PenTool size={15} />
+        </button>
+
+        <button
+          className={`icon-btn ${tool === "highlighter" ? "active" : ""}`}
+          onClick={() => {
+            setTool("highlighter");
+            setOpenMenu(null);
+          }}
+          title="Highlighter (Shift+P)"
+        >
+          <Highlighter size={15} />
+        </button>
+
+        <button
+          className={`icon-btn ${tool === "eraser" ? "active" : ""}`}
+          onClick={() => {
+            setTool("eraser");
+            setOpenMenu(null);
+          }}
+          title="Object Eraser (E) — drag over strokes/shapes to erase"
+        >
+          <Eraser size={15} />
+        </button>
+
+        <span style={{ width: 1, height: 18, background: "var(--border-subtle)", margin: "0 3px", flexShrink: 0 }} />
+
+        {/* Text */}
+        <button
+          className={`icon-btn ${tool === "text" ? "active" : ""}`}
+          onClick={() => {
+            setTool("text");
+            setOpenMenu(null);
+          }}
+          title="Standalone Text (T) — click canvas to type"
+        >
+          <Type size={15} />
+        </button>
+
+        {/* Note Card & Sticky */}
+        <button
+          className="icon-btn"
+          onClick={() => toggleMenu("note")}
+          title="Insert Live Note Card or Sticky (N)"
+        >
+          <FilePlus2 size={15} />
+        </button>
+
+        {/* Frame / Slide */}
+        <button
+          className={`icon-btn ${tool === "frame" ? "active" : ""}`}
+          onClick={() => {
+            setTool("frame");
+            toggleMenu("frame");
+          }}
+          title="Frame / Slide (F)"
+        >
+          <Frame size={15} />
+        </button>
 
         {/* Quick Mindmap */}
         <button

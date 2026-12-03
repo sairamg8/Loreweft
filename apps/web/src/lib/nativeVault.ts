@@ -312,6 +312,73 @@ export async function disconnectDesktopGoogleDrive(): Promise<void> {
   await invoke("oauth_google_disconnect");
 }
 
+export interface DeviceFlowStartDto {
+  deviceCode: string;
+  userCode: string;
+  verificationUrl: string;
+  expiresIn: number;
+  interval: number;
+}
+
+export interface DeviceFlowPollDto {
+  status: "pending" | "slow_down" | "authorized" | "error";
+  accessToken: string | null;
+  error: string | null;
+}
+
+export async function startDeviceGoogleSignIn(): Promise<DeviceFlowStartDto> {
+  return invoke<DeviceFlowStartDto>("oauth_google_device_start");
+}
+
+export async function pollDeviceGoogleSignIn(deviceCode: string): Promise<DeviceFlowPollDto> {
+  return invoke<DeviceFlowPollDto>("oauth_google_device_poll", { deviceCode });
+}
+
+interface AndroidNativeBridge {
+  setSystemBarTheme?: (isLight: boolean, bgHex: string) => void;
+  openExternalUrl?: (url: string) => void;
+  copyText?: (text: string) => void;
+}
+
+function getAndroidBridge(): AndroidNativeBridge | null {
+  if (typeof window === "undefined") return null;
+  const w = window as unknown as { LoreweftAndroid?: AndroidNativeBridge };
+  return w.LoreweftAndroid ?? null;
+}
+
+export function syncAndroidSystemBarTheme(theme: "light" | "warm-light" | "dark" | "comfort-dark"): void {
+  const bridge = getAndroidBridge();
+  if (!bridge?.setSystemBarTheme) return;
+  const isLight = theme === "light" || theme === "warm-light";
+  const bgMap: Record<typeof theme, string> = {
+    light: "#FAF9F7",
+    "warm-light": "#F6EFE4",
+    dark: "#141517",
+    "comfort-dark": "#1B1816",
+  };
+  bridge.setSystemBarTheme(isLight, bgMap[theme]);
+}
+
+export function openAndroidExternalUrl(url: string): boolean {
+  const bridge = getAndroidBridge();
+  if (bridge?.openExternalUrl) {
+    bridge.openExternalUrl(url);
+    return true;
+  }
+  window.open(url, "_blank", "noopener,noreferrer");
+  return false;
+}
+
+export function copyTextWithNativeFallback(text: string): void {
+  const bridge = getAndroidBridge();
+  if (bridge?.copyText) {
+    bridge.copyText(text);
+  }
+  if (navigator.clipboard?.writeText) {
+    void navigator.clipboard.writeText(text).catch(() => {});
+  }
+}
+
 export function dtoToVaultNote(dto: DiskNoteDto): VaultNote {
   const status: NoteStatus =
     dto.status === "in-progress" || dto.status === "done" ? dto.status : "backlog";

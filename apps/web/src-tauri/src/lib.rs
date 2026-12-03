@@ -845,6 +845,8 @@ pub fn run() {
             oauth::oauth_google_status,
             oauth::oauth_google_save_config,
             oauth::oauth_google_sign_in,
+            oauth::oauth_google_device_start,
+            oauth::oauth_google_device_poll,
             oauth::oauth_google_access_token,
             oauth::oauth_google_disconnect,
         ])
