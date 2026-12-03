@@ -18,18 +18,22 @@ import {
   ChevronRight,
   Copy,
   GripVertical,
+  Paperclip,
   Plus,
   Search,
   Star,
   Trash2,
   X,
 } from "lucide-react";
+import { getAttachmentKind } from "../lib/assetResolver";
 import { editorJsonToMarkdown, markdownToEditorHtml } from "../lib/editorMarkdown";
+import { isDesktopRuntime } from "../lib/nativeVault";
 import { useVaultStore } from "../store/useVaultStore";
 import type { NoteStatus } from "../types/vault";
 import { BubbleToolbar } from "./editor/BubbleToolbar";
 import { Callout, type CalloutKind } from "./editor/CalloutExtension";
-import { SlashMenu } from "./editor/SlashMenu";
+import { MediaAttachment } from "./editor/MediaAttachmentExtension";
+import { SlashMenu, type MediaUploadKind } from "./editor/SlashMenu";
 import { WikilinkDecorator } from "./editor/WikilinkExtension";
 import { WikilinkMenu } from "./editor/WikilinkMenu";
 
@@ -40,19 +44,29 @@ export function PageEditor() {
   const {
     notes,
     activeNoteId,
+    workspaces,
+    activeWorkspaceId,
     updateNote,
     deleteNote,
     toggleFavoriteNote,
     setActiveNote,
     createNote,
+    uploadAttachmentFile,
+    importDesktopAttachments,
   } = useVaultStore();
   const note = notes.find((n) => n.id === activeNoteId && !n.trashedAt) ?? notes.find((n) => !n.trashedAt) ?? notes[0];
+  const activeWs = workspaces.find((w) => w.id === activeWorkspaceId);
+  const isLocalDisk = activeWs?.storageKind === "local-folder";
 
   // Always-fresh refs to eliminate stale closure bugs inside useEditor callbacks (P0 #1)
   const activeNoteRef = useRef(note);
   activeNoteRef.current = note;
   const notesRef = useRef(notes);
   notesRef.current = notes;
+  const fileInputRef = useRef<HTMLInputElement>(null);
+  const uploadHandlerRef = useRef<(files: File[], pos?: number) => Promise<void>>(async () => {});
+  const [uploadAccept, setUploadAccept] = useState<string>("*/*");
+  const [dragOverEditor, setDragOverEditor] = useState(false);
 
   const [propsExpanded, setPropsExpanded] = useState(false);
   const [iconPickerOpen, setIconPickerOpen] = useState(false);
@@ -101,6 +115,7 @@ export function PageEditor() {
       TableHeader,
       TableCell,
       Callout,
+      MediaAttachment,
       WikilinkDecorator,
     ],
     content: note ? markdownToEditorHtml(note.body) : "",
@@ -108,6 +123,30 @@ export function PageEditor() {
       attributes: {
         class: "affine-prosemirror",
         spellcheck: "false",
+      },
+      handleDrop: (view, event) => {
+        const files = event.dataTransfer?.files;
+        if (!files || files.length === 0) return false;
+        event.preventDefault();
+        setDragOverEditor(false);
+        const coords = view.posAtCoords({ left: event.clientX, top: event.clientY });
+        void uploadHandlerRef.current(Array.from(files), coords?.pos);
+        return true;
+      },
+      handlePaste: (_view, event) => {
+        const items = event.clipboardData?.files;
+        if (!items || items.length === 0) return false;
+        event.preventDefault();
+        const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+        const files = Array.from(items).map((f, idx) => {
+          if (f.name && f.name !== "image.png" && f.name !== "blob") return f;
+          const ext = f.type.split("/")[1]?.replace("jpeg", "jpg") || "png";
+          return new File([f], `pasted-image-${stamp}${idx > 0 ? `-${idx}` : ""}.${ext}`, {
+            type: f.type || "image/png",
+          });
+        });
+        void uploadHandlerRef.current(files);
+        return true;
       },
       handleClick: (_view, _pos, event) => {
         const el = (event.target as HTMLElement | null)?.closest("[data-wikilink-target]") as HTMLElement | null;
@@ -209,6 +248,72 @@ export function PageEditor() {
       setBlockMenuOpen(false);
     }
   }, [editor, note?.id, note?.body]);
+
+  // Upload one or more files and insert MediaAttachment blocks cleanly into TipTap
+  const uploadAndInsertFiles = useCallback(
+    async (files: File[], insertPos?: number) => {
+      if (!editor || files.length === 0) return;
+      const nodesToInsert: Array<{ type: string; attrs: Record<string, unknown> }> = [];
+      for (const file of files) {
+        try {
+          const att = await uploadAttachmentFile(file);
+          nodesToInsert.push({
+            type: "mediaAttachment",
+            attrs: {
+              src: att.relPath,
+              alt: file.name || att.fileName,
+              kind: getAttachmentKind(att.mimeType, att.relPath),
+              width: 100,
+            },
+          });
+        } catch {
+          // Ignore individual upload errors
+        }
+      }
+      if (nodesToInsert.length === 0) return;
+      const chain = editor.chain().focus();
+      if (typeof insertPos === "number") {
+        chain.insertContentAt(insertPos, nodesToInsert).run();
+      } else {
+        chain.insertContent(nodesToInsert).run();
+      }
+    },
+    [editor, uploadAttachmentFile]
+  );
+
+  uploadHandlerRef.current = uploadAndInsertFiles;
+
+  const triggerMediaUpload = useCallback(
+    async (kind: MediaUploadKind = "all") => {
+      if (isDesktopRuntime() && isLocalDisk) {
+        const imported = await importDesktopAttachments(kind);
+        if (!editor || imported.length === 0) return;
+        const nodesToInsert = imported.map((att) => ({
+          type: "mediaAttachment",
+          attrs: {
+            src: att.relPath,
+            alt: att.fileName,
+            kind: getAttachmentKind(att.mimeType, att.relPath),
+            width: 100,
+          },
+        }));
+        editor.chain().focus().insertContent(nodesToInsert).run();
+        return;
+      }
+
+      const accept =
+        kind === "image"
+          ? "image/*"
+          : kind === "pdf"
+          ? "application/pdf,.pdf"
+          : kind === "audio"
+          ? "audio/*,video/*"
+          : "*/*";
+      setUploadAccept(accept);
+      setTimeout(() => fileInputRef.current?.click(), 10);
+    },
+    [editor, importDesktopAttachments, isLocalDisk]
+  );
 
   // Track hovered top-level block for AFFiNE left gutter (+ / ⋮⋮)
   const handleMouseMove = useCallback(
@@ -534,14 +639,25 @@ export function PageEditor() {
               <span style={{ opacity: 0.7 }}>· {note.status}</span>
               <span style={{ color: "var(--link)" }}>{note.tags.map((t) => `#${t}`).join(" ")}</span>
             </button>
-            <button
-              className="icon-btn"
-              onClick={() => setFindOpen((v) => !v)}
-              title="Find & Replace in Note (Ctrl/⌘F)"
-              style={{ fontSize: 11.5, color: "var(--text-muted)" }}
-            >
-              <Search size={13} />
-            </button>
+            <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+              <button
+                className="icon-btn"
+                onClick={() => void triggerMediaUpload("all")}
+                title="Attach Image, PDF, Audio, or File (or paste / drag-and-drop)"
+                style={{ fontSize: 11.5, color: "var(--text-muted)" }}
+              >
+                <Paperclip size={13} />
+                <span>Attach</span>
+              </button>
+              <button
+                className="icon-btn"
+                onClick={() => setFindOpen((v) => !v)}
+                title="Find & Replace in Note (Ctrl/⌘F)"
+                style={{ fontSize: 11.5, color: "var(--text-muted)" }}
+              >
+                <Search size={13} />
+              </button>
+            </div>
           </div>
 
           {propsExpanded && (
@@ -724,6 +840,22 @@ export function PageEditor() {
           onMouseLeave={() => {
             if (!blockMenuOpen) setGutterTop(null);
           }}
+          onDragOver={(e) => {
+            if (e.dataTransfer?.types?.includes("Files")) {
+              e.preventDefault();
+              setDragOverEditor(true);
+            }
+          }}
+          onDragLeave={() => setDragOverEditor(false)}
+          style={
+            dragOverEditor
+              ? {
+                  outline: "2px dashed var(--accent)",
+                  outlineOffset: 8,
+                  borderRadius: 12,
+                }
+              : undefined
+          }
         >
           {/* Floating Left Gutter (+ and ⋮⋮ handle on hovered block) */}
           {gutterTop !== null && (
@@ -806,6 +938,21 @@ export function PageEditor() {
       {/* Floating AFFiNE Selection Bubble Toolbar */}
       {editor && <BubbleToolbar editor={editor} />}
 
+      {/* Hidden Web/Mobile File Input for Slash & Attach Uploads */}
+      <input
+        ref={fileInputRef}
+        type="file"
+        multiple
+        accept={uploadAccept}
+        style={{ display: "none" }}
+        onChange={(e) => {
+          if (e.target.files?.length) {
+            void uploadAndInsertFiles(Array.from(e.target.files));
+            e.target.value = "";
+          }
+        }}
+      />
+
       {/* Floating AFFiNE / Slash Command Menu */}
       {editor && (
         <SlashMenu
@@ -815,6 +962,7 @@ export function PageEditor() {
           position={slashState.position}
           slashRange={slashState.range}
           onClose={() => setSlashState((s) => ({ ...s, open: false }))}
+          onUploadMedia={(kind) => void triggerMediaUpload(kind)}
           onOpenWikilink={() => {
             const pos = editor.state.selection.from;
             const coords = editor.view.coordsAtPos(pos);

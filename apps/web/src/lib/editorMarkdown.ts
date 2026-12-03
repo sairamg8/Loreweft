@@ -1,5 +1,17 @@
 import type { JSONContent } from "@tiptap/react";
 import { marked } from "marked";
+import { getAttachmentKind } from "./assetResolver";
+
+const ATTACHMENT_EXT_RE =
+  /\.(png|jpe?g|gif|webp|svg|avif|bmp|pdf|mp3|wav|ogg|m4a|flac|mp4|webm|mov|zip|docx?|xlsx?|pptx?|csv|json|txt)$/i;
+
+function escapeAttr(val: string): string {
+  return val
+    .replace(/&/g, "&amp;")
+    .replace(/"/g, "&quot;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;");
+}
 
 /**
  * Replaces `==highlight==` outside fenced/inline code with `<mark>` before Markdown parsing.
@@ -16,34 +28,94 @@ function preprocessHighlights(md: string): string {
 
 /**
  * Converts stored Markdown into TipTap-compatible HTML (preserving task lists,
- * callouts, highlights, underline, code blocks, tables, and [[wikilinks]]).
+ * callouts, highlights, underline, code blocks, tables, [[wikilinks]],
+ * CommonMark images `![alt](path)`, Obsidian media embeds `![[file.ext]]`,
+ * and standalone attachment links `[label](Assets/file.pdf)`).
  */
 export function markdownToEditorHtml(markdown: string): string {
   const normalized = preprocessHighlights(markdown.replace(/\r\n/g, "\n"));
   const lines = normalized.split("\n");
   const processed: string[] = [];
   let i = 0;
+  let inFence = false;
 
   while (i < lines.length) {
     const line = lines[i];
-    const calloutMatch = line.match(/^>\s*\[!(\w+)\]\s*(.*)$/);
-    if (calloutMatch) {
-      const kind = calloutMatch[1].toLowerCase();
-      const title = calloutMatch[2].trim();
-      const bodyLines: string[] = [];
+
+    if (line.trim().startsWith("```")) {
+      inFence = !inFence;
+      processed.push(line);
       i++;
-      while (i < lines.length && lines[i].startsWith(">")) {
-        bodyLines.push(lines[i].replace(/^>\s?/, ""));
-        i++;
-      }
-      // Keep title as its own paragraph separated from body so round-trip stays lossless
-      const sections: string[] = [];
-      if (title) sections.push(`**${title}**`);
-      if (bodyLines.length > 0) sections.push(bodyLines.join("\n"));
-      const innerHtml = marked.parse(sections.join("\n\n"), { async: false }) as string;
-      processed.push(`<div data-callout="${kind}">${innerHtml}</div>`);
       continue;
     }
+
+    if (!inFence) {
+      // 1. Callout blocks (> [!kind] Title)
+      const calloutMatch = line.match(/^>\s*\[!(\w+)\]\s*(.*)$/);
+      if (calloutMatch) {
+        const kind = calloutMatch[1].toLowerCase();
+        const title = calloutMatch[2].trim();
+        const bodyLines: string[] = [];
+        i++;
+        while (i < lines.length && lines[i].startsWith(">")) {
+          bodyLines.push(lines[i].replace(/^>\s?/, ""));
+          i++;
+        }
+        const sections: string[] = [];
+        if (title) sections.push(`**${title}**`);
+        if (bodyLines.length > 0) sections.push(bodyLines.join("\n"));
+        const innerHtml = marked.parse(sections.join("\n\n"), { async: false }) as string;
+        processed.push(`<div data-callout="${kind}">${innerHtml}</div>`);
+        continue;
+      }
+
+      const trimmed = line.trim();
+
+      // 2. Obsidian media embeds: ![[diagram.png]] or ![[Assets/spec.pdf|Spec]]
+      const obsidianEmbed = trimmed.match(/^!\[\[([^\]|]+)(?:\|([^\]]+))?\]\]$/);
+      if (obsidianEmbed && ATTACHMENT_EXT_RE.test(obsidianEmbed[1].trim())) {
+        const rawTarget = obsidianEmbed[1].trim();
+        const src = rawTarget.includes("/") ? rawTarget : `Assets/${rawTarget}`;
+        const alt = (obsidianEmbed[2] ?? rawTarget.split("/").pop() ?? rawTarget).trim();
+        const kind = getAttachmentKind(undefined, src);
+        processed.push(
+          `<div data-media-attachment="true" data-src="${escapeAttr(src)}" data-alt="${escapeAttr(alt)}" data-kind="${kind}"></div>`
+        );
+        i++;
+        continue;
+      }
+
+      // 3. Standalone Markdown image: ![alt](src)
+      const imageLine = trimmed.match(/^!\[([^\]]*)\]\(([^)\s]+)\)$/);
+      if (imageLine) {
+        const alt = imageLine[1].trim();
+        const src = imageLine[2].trim();
+        const kind = getAttachmentKind(undefined, src);
+        processed.push(
+          `<div data-media-attachment="true" data-src="${escapeAttr(src)}" data-alt="${escapeAttr(alt)}" data-kind="${kind}"></div>`
+        );
+        i++;
+        continue;
+      }
+
+      // 4. Standalone local attachment link: [Spec.pdf](Assets/spec-a1b2c3d4.pdf)
+      const fileLink = trimmed.match(/^\[([^\]]+)\]\(([^)\s]+)\)$/);
+      if (
+        fileLink &&
+        !/^https?:\/\//i.test(fileLink[2]) &&
+        ATTACHMENT_EXT_RE.test(fileLink[2])
+      ) {
+        const alt = fileLink[1].trim();
+        const src = fileLink[2].trim();
+        const kind = getAttachmentKind(undefined, src);
+        processed.push(
+          `<div data-media-attachment="true" data-src="${escapeAttr(src)}" data-alt="${escapeAttr(alt)}" data-kind="${kind}"></div>`
+        );
+        i++;
+        continue;
+      }
+    }
+
     processed.push(line);
     i++;
   }
@@ -117,6 +189,16 @@ function serializeBlock(node: JSONContent, depth: number): string {
     }
     case "paragraph":
       return serializeInline(node.content);
+    case "mediaAttachment": {
+      const src = String(node.attrs?.src ?? "").trim();
+      const alt = String(node.attrs?.alt ?? "").trim();
+      const kind = String(node.attrs?.kind ?? getAttachmentKind(undefined, src));
+      if (!src) return "";
+      if (kind === "image") {
+        return `![${alt || src.split("/").pop() || "image"}](${src})`;
+      }
+      return `[${alt || src.split("/").pop() || "file"}](${src})`;
+    }
     case "bulletList":
       return (node.content ?? [])
         .map((li) => {

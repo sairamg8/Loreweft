@@ -10,6 +10,7 @@ import {
   RotateCw,
   X,
 } from "lucide-react";
+import { getAttachmentKind } from "../lib/assetResolver";
 import { sanitizeFilename } from "../lib/markdown";
 import { useVaultStore } from "../store/useVaultStore";
 import type {
@@ -33,6 +34,7 @@ import {
   type Rect,
   type SnapGuide,
 } from "./canvas/canvasGeometry";
+import { CanvasMediaCard } from "./canvas/CanvasMediaCard";
 import { CanvasSelectionBar } from "./canvas/CanvasSelectionBar";
 import { CanvasShapeSvg, FreehandStrokeSvg } from "./canvas/CanvasShapeSvg";
 import { CanvasToolDock, type CanvasTool } from "./canvas/CanvasToolDock";
@@ -61,6 +63,7 @@ export function InfiniteCanvas() {
     addCanvasNode,
     updateCanvasNodes,
     updateCanvasEdges,
+    commitCanvasSave,
     pushCanvasHistory,
     undoCanvas,
     redoCanvas,
@@ -75,7 +78,10 @@ export function InfiniteCanvas() {
     deleteCanvasBoard,
     updateNote,
     setActiveNote,
+    uploadAttachmentFile,
   } = useVaultStore();
+
+  const [dragOverCanvas, setDragOverCanvas] = useState(false);
 
   const viewportRef = useRef<HTMLDivElement>(null);
   const [pan, setPan] = useState({ x: 48, y: 48 });
@@ -802,16 +808,19 @@ export function InfiniteCanvas() {
         setSnapGuides([]);
       }
 
-      updateCanvasNodes((nodes) =>
-        nodes.map((n) => {
-          const o = origPos.get(n.id);
-          if (!o || n.locked) return n;
-          return {
-            ...n,
-            x: Math.round(o.x + rawDx + snapDx),
-            y: Math.round(o.y + rawDy + snapDy),
-          };
-        })
+      updateCanvasNodes(
+        (nodes) =>
+          nodes.map((n) => {
+            const o = origPos.get(n.id);
+            if (!o || n.locked) return n;
+            return {
+              ...n,
+              x: Math.round(o.x + rawDx + snapDx),
+              y: Math.round(o.y + rawDy + snapDy),
+            };
+          }),
+        false,
+        false
       );
     };
 
@@ -819,6 +828,7 @@ export function InfiniteCanvas() {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", up);
       setSnapGuides([]);
+      commitCanvasSave();
     };
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", up);
@@ -853,15 +863,19 @@ export function InfiniteCanvas() {
       if (ev.shiftKey && (dir === "nw" || dir === "ne" || dir === "se" || dir === "sw")) {
         h = Math.max(40, w / ratio);
       }
-      updateCanvasNodes((nodes) =>
-        nodes.map((n) =>
-          n.id === node.id ? { ...n, x: Math.round(x), y: Math.round(y), w: Math.round(w), h: Math.round(h) } : n
-        )
+      updateCanvasNodes(
+        (nodes) =>
+          nodes.map((n) =>
+            n.id === node.id ? { ...n, x: Math.round(x), y: Math.round(y), w: Math.round(w), h: Math.round(h) } : n
+          ),
+        false,
+        false
       );
     };
     const up = () => {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", up);
+      commitCanvasSave();
     };
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", up);
@@ -878,11 +892,16 @@ export function InfiniteCanvas() {
       let deg = (Math.atan2(w.y - center.y, w.x - center.x) * 180) / Math.PI + 90;
       if (ev.shiftKey) deg = Math.round(deg / 15) * 15;
       else deg = Math.round(deg);
-      updateCanvasNodes((nodes) => nodes.map((n) => (n.id === node.id ? { ...n, rotation: deg } : n)));
+      updateCanvasNodes(
+        (nodes) => nodes.map((n) => (n.id === node.id ? { ...n, rotation: deg } : n)),
+        false,
+        false
+      );
     };
     const up = () => {
       window.removeEventListener("pointermove", onMove);
       window.removeEventListener("pointerup", up);
+      commitCanvasSave();
     };
     window.addEventListener("pointermove", onMove);
     window.addEventListener("pointerup", up);
@@ -899,6 +918,17 @@ export function InfiniteCanvas() {
               type: "file",
               file: `${sanitizeFilename(notes.find((x) => x.id === n.noteId)?.title ?? "Note")}.md`,
               loreweftNoteId: n.noteId,
+              x: n.x,
+              y: n.y,
+              width: n.w,
+              height: n.h,
+            }
+          : n.type === "image" || n.type === "file"
+          ? {
+              id: n.id,
+              type: "file",
+              file: n.attachmentPath ?? n.fileName ?? "",
+              loreweftType: n.type,
               x: n.x,
               y: n.y,
               width: n.w,
@@ -1023,13 +1053,97 @@ export function InfiniteCanvas() {
       ? "text"
       : "default";
 
+  // Upload dropped or pasted files onto the Infinite Canvas
+  const placeFilesOnCanvas = useCallback(
+    async (files: File[], worldAnchor?: { x: number; y: number }) => {
+      let offset = 0;
+      const createdIds: string[] = [];
+      for (const file of files) {
+        try {
+          const att = await uploadAttachmentFile(file);
+          const kind = getAttachmentKind(att.mimeType, att.relPath);
+          const isImg = kind === "image";
+          const w = isImg ? 340 : 280;
+          const h = isImg ? 240 : 120;
+          const base = worldAnchor
+            ? { x: Math.round(worldAnchor.x - w / 2 + offset), y: Math.round(worldAnchor.y - h / 2 + offset) }
+            : findFreeCanvasSpot(canvasNodes, w, h, viewportCenterWorld(), { gap: 28 });
+          const id = addCanvasNode({
+            type: isImg ? "image" : "file",
+            title: file.name || att.fileName,
+            fileName: file.name || att.fileName,
+            attachmentPath: att.relPath,
+            mimeType: att.mimeType,
+            sizeBytes: att.sizeBytes,
+            x: base.x,
+            y: base.y,
+            w,
+            h,
+          });
+          createdIds.push(id);
+          offset += 34;
+        } catch {
+          // Ignore individual file error
+        }
+      }
+      if (createdIds.length > 0) {
+        setSelectedNodeIds(createdIds);
+      }
+    },
+    [uploadAttachmentFile, canvasNodes, viewportCenterWorld, addCanvasNode]
+  );
+
+  // Paste screenshots/images directly onto the canvas (Ctrl/Cmd+V)
+  useEffect(() => {
+    const onPaste = (e: ClipboardEvent) => {
+      const target = e.target as HTMLElement | null;
+      if (target && (target.tagName === "INPUT" || target.tagName === "TEXTAREA" || target.isContentEditable)) {
+        return;
+      }
+      const files = e.clipboardData?.files;
+      if (!files || files.length === 0) return;
+      e.preventDefault();
+      const stamp = new Date().toISOString().replace(/[:.]/g, "-").slice(0, 19);
+      const named = Array.from(files).map((f, idx) => {
+        if (f.name && f.name !== "image.png" && f.name !== "blob") return f;
+        const ext = f.type.split("/")[1]?.replace("jpeg", "jpg") || "png";
+        return new File([f], `canvas-paste-${stamp}${idx > 0 ? `-${idx}` : ""}.${ext}`, {
+          type: f.type || "image/png",
+        });
+      });
+      void placeFilesOnCanvas(named);
+    };
+    window.addEventListener("paste", onPaste);
+    return () => window.removeEventListener("paste", onPaste);
+  }, [placeFilesOnCanvas]);
+
   return (
     <div
       ref={viewportRef}
       className="canvas-viewport"
       onWheel={onViewportWheel}
       onPointerDown={onViewportPointerDown}
-      style={{ cursor: cursorStyle }}
+      onDragOver={(e) => {
+        if (e.dataTransfer?.types?.includes("Files")) {
+          e.preventDefault();
+          setDragOverCanvas(true);
+        }
+      }}
+      onDragLeave={(e) => {
+        if (e.currentTarget === e.target) setDragOverCanvas(false);
+      }}
+      onDrop={(e) => {
+        if (!e.dataTransfer?.files?.length) return;
+        e.preventDefault();
+        setDragOverCanvas(false);
+        const worldPos = screenToWorld(e.clientX, e.clientY);
+        void placeFilesOnCanvas(Array.from(e.dataTransfer.files), worldPos);
+      }}
+      style={{
+        cursor: cursorStyle,
+        outline: dragOverCanvas ? "2px dashed var(--accent)" : undefined,
+        outlineOffset: dragOverCanvas ? -6 : undefined,
+      }}
     >
       {/* Tool Dock + Board Switcher + Top-Right Viewport Controls */}
       {presentSlideIdx === null && (
@@ -1743,6 +1857,11 @@ export function InfiniteCanvas() {
                       />
                     ))}
                 </>
+              )}
+
+              {/* IMAGE & FILE ATTACHMENT CARDS */}
+              {(node.type === "image" || node.type === "file") && (
+                <CanvasMediaCard node={node} />
               )}
 
               {/* 8-Point Resize + Rotation + Quick-Flow '+' Auto-Complete Handles */}

@@ -7,6 +7,7 @@ import {
   FolderOpen,
   GitFork,
   LayoutGrid,
+  Paperclip,
   Plus,
   RotateCcw,
   Settings2,
@@ -16,6 +17,7 @@ import {
 import { formatRelativeTime } from "../lib/markdown";
 import { isDesktopRuntime } from "../lib/nativeVault";
 import { useVaultStore } from "../store/useVaultStore";
+import { WorkspaceSwitcher } from "./WorkspaceSwitcher";
 
 interface SidebarProps {
   onOpenSync: () => void;
@@ -24,11 +26,14 @@ interface SidebarProps {
 export function Sidebar({ onOpenSync }: SidebarProps) {
   const {
     notes,
+    attachments,
     activeNoteId,
     activeMode,
     activeTagFilter,
     sync,
     diskVaultPath,
+    canvasBoards,
+    activeCanvasBoardId,
     setActiveNote,
     setMode,
     setTagFilter,
@@ -44,6 +49,8 @@ export function Sidebar({ onOpenSync }: SidebarProps) {
   const [trashExpanded, setTrashExpanded] = useState(false);
 
   const desktopMode = isDesktopRuntime();
+  const activeBoardName =
+    canvasBoards.find((b) => b.id === activeCanvasBoardId)?.name ?? "Main Canvas";
   const vaultFolderName = diskVaultPath
     ? diskVaultPath.split(/[\\/]/).filter(Boolean).pop() ?? diskVaultPath
     : "Open Local Vault";
@@ -95,22 +102,18 @@ export function Sidebar({ onOpenSync }: SidebarProps) {
 
   return (
     <aside className="sidebar">
-      {/* Vault Header */}
+      {/* Workspace Switcher & New Note Header */}
       <div
         style={{
-          padding: "12px 14px",
+          padding: "8px 10px",
           borderBottom: "1px solid var(--border-subtle)",
           display: "flex",
           alignItems: "center",
           justifyContent: "space-between",
+          gap: 6,
         }}
       >
-        <div style={{ minWidth: 0 }}>
-          <div style={{ fontSize: 13, fontWeight: 600 }}>Personal Lore</div>
-          <div style={{ fontSize: 11, color: "var(--text-muted)" }}>
-            Offline Vault · {notes.length} notes
-          </div>
-        </div>
+        <WorkspaceSwitcher onSwitched={closeOnMobile} />
         <button
           className="icon-btn bordered"
           onClick={() => {
@@ -118,6 +121,7 @@ export function Sidebar({ onOpenSync }: SidebarProps) {
             closeOnMobile();
           }}
           title="New Note"
+          style={{ flexShrink: 0 }}
         >
           <Plus size={14} />
         </button>
@@ -148,7 +152,7 @@ export function Sidebar({ onOpenSync }: SidebarProps) {
             closeOnMobile();
           }}
         >
-          <LayoutGrid size={14} /> Architecture.canvas
+          <LayoutGrid size={14} /> {activeBoardName}.canvas
         </button>
         <button
           className={`icon-btn ${activeMode === "collections" ? "active" : ""}`}
@@ -158,7 +162,24 @@ export function Sidebar({ onOpenSync }: SidebarProps) {
             closeOnMobile();
           }}
         >
-          <GitFork size={14} /> Roadmap Collection
+          <GitFork size={14} /> Collections
+        </button>
+        <button
+          className={`icon-btn ${activeMode === "attachments" ? "active" : ""}`}
+          style={{ justifyContent: "space-between", width: "100%", fontSize: 12 }}
+          onClick={() => {
+            setMode("attachments");
+            closeOnMobile();
+          }}
+        >
+          <span style={{ display: "flex", alignItems: "center", gap: 8 }}>
+            <Paperclip size={14} /> Files &amp; Media
+          </span>
+          {attachments.length > 0 && (
+            <span style={{ fontSize: 10.5, color: "var(--text-muted)", fontFamily: "var(--font-mono)" }}>
+              {attachments.length}
+            </span>
+          )}
         </button>
       </div>
 

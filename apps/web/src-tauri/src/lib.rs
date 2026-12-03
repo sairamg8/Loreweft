@@ -3,8 +3,11 @@ use std::fs;
 use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{OnceLock, RwLock};
 use std::time::UNIX_EPOCH;
 
+use base64::Engine as _;
+use loreweft_core::attachments::{list_attachments, mime_from_path, save_attachment, AttachmentMeta};
 use loreweft_core::frontmatter::{NoteFrontmatter, ParsedNote};
 use loreweft_core::vault::Vault;
 use serde::{Deserialize, Serialize};
@@ -15,6 +18,69 @@ use tauri::{AppHandle, Manager, WindowEvent};
 mod oauth;
 
 static TRAY_READY: AtomicBool = AtomicBool::new(false);
+static ACTIVE_VAULT_ROOT: OnceLock<RwLock<Option<PathBuf>>> = OnceLock::new();
+
+fn active_vault_lock() -> &'static RwLock<Option<PathBuf>> {
+    ACTIVE_VAULT_ROOT.get_or_init(|| RwLock::new(None))
+}
+
+fn set_active_vault_root(path: &Path) {
+    if let Ok(mut guard) = active_vault_lock().write() {
+        *guard = Some(path.to_path_buf());
+    }
+}
+
+fn get_active_vault_root() -> Option<PathBuf> {
+    active_vault_lock().read().ok().and_then(|g| g.clone())
+}
+
+fn percent_decode(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%' && i + 2 < bytes.len() {
+            if let Ok(hex) = std::str::from_utf8(&bytes[i + 1..i + 3]) {
+                if let Ok(val) = u8::from_str_radix(hex, 16) {
+                    out.push(val);
+                    i += 3;
+                    continue;
+                }
+            }
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8_lossy(&out).to_string()
+}
+
+fn config_dir() -> Result<PathBuf, String> {
+    let home = std::env::var("HOME")
+        .or_else(|_| std::env::var("USERPROFILE"))
+        .map_err(|_| "Could not determine user home directory".to_string())?;
+    let dir = PathBuf::from(home).join(".config").join("loreweft");
+    fs::create_dir_all(&dir).map_err(|e| format!("Failed to create config dir: {}", e))?;
+    Ok(dir)
+}
+
+fn workspaces_registry_path() -> Result<PathBuf, String> {
+    Ok(config_dir()?.join("workspaces.json"))
+}
+
+fn open_path_in_os(path: &Path) -> Result<(), String> {
+    #[cfg(target_os = "linux")]
+    let status = std::process::Command::new("xdg-open").arg(path).spawn();
+    #[cfg(target_os = "macos")]
+    let status = std::process::Command::new("open").arg(path).spawn();
+    #[cfg(target_os = "windows")]
+    let status = std::process::Command::new("cmd")
+        .args(["/C", "start", "", &path.to_string_lossy()])
+        .spawn();
+
+    status
+        .map(|_| ())
+        .map_err(|e| format!("Failed to open path in OS: {}", e))
+}
 
 fn show_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
@@ -67,7 +133,10 @@ fn acquire_single_instance() -> InstanceRole {
         if stream.write_all(b"LOREWEFT_SHOW\n").is_ok() {
             let mut ack = [0u8; 32];
             if let Ok(n) = stream.read(&mut ack) {
-                if std::str::from_utf8(&ack[..n]).unwrap_or("").starts_with("LOREWEFT_ACK") {
+                if std::str::from_utf8(&ack[..n])
+                    .unwrap_or("")
+                    .starts_with("LOREWEFT_ACK")
+                {
                     return InstanceRole::SecondaryWoken;
                 }
             }
@@ -83,6 +152,45 @@ fn acquire_single_instance() -> InstanceRole {
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
+pub struct WorkspaceRecordDto {
+    pub id: String,
+    pub name: String,
+    pub icon: String,
+    pub accent_color: String,
+    pub storage_kind: String,
+    pub path: Option<String>,
+    pub attachments_dir: String,
+    pub pinned: bool,
+    pub created_at: u64,
+    pub last_opened_at: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
+pub struct AttachmentDto {
+    pub hash: String,
+    pub rel_path: String,
+    pub file_name: String,
+    pub mime_type: String,
+    pub size_bytes: u64,
+    pub created_at: u64,
+}
+
+impl From<AttachmentMeta> for AttachmentDto {
+    fn from(m: AttachmentMeta) -> Self {
+        Self {
+            hash: m.hash,
+            rel_path: m.rel_path,
+            file_name: m.file_name,
+            mime_type: m.mime_type,
+            size_bytes: m.size_bytes,
+            created_at: m.created_at,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+#[serde(rename_all = "camelCase")]
 pub struct DiskNoteDto {
     pub id: String,
     pub title: String,
@@ -91,15 +199,24 @@ pub struct DiskNoteDto {
     pub status: String,
     pub tags: Vec<String>,
     pub body: String,
+    pub favorite: bool,
+    pub icon: Option<String>,
+    pub created_at: u64,
     pub updated_at: u64,
+    pub trashed_at: Option<u64>,
+    pub properties: BTreeMap<String, String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct VaultSnapshotDto {
     pub vault_path: String,
+    pub manifest_json: Option<String>,
     pub notes: Vec<DiskNoteDto>,
+    pub boards_json: Option<String>,
     pub canvas_json: Option<String>,
+    pub collections_json: Option<String>,
+    pub attachments: Vec<AttachmentDto>,
 }
 
 #[derive(Debug, Clone, Deserialize)]
@@ -107,9 +224,68 @@ pub struct VaultSnapshotDto {
 pub struct SaveNotePayload {
     pub id: String,
     pub title: String,
+    pub folder: String,
     pub status: String,
     pub tags: Vec<String>,
     pub body: String,
+    #[serde(default)]
+    pub favorite: bool,
+    pub icon: Option<String>,
+    pub created_at: Option<u64>,
+    pub trashed_at: Option<u64>,
+    #[serde(default)]
+    pub properties: BTreeMap<String, String>,
+}
+
+fn sanitize_path_segment(seg: &str) -> String {
+    let cleaned: String = seg
+        .chars()
+        .map(|c| match c {
+            '<' | '>' | ':' | '"' | '/' | '\\' | '|' | '?' | '*' => '-',
+            _ => c,
+        })
+        .collect();
+    let trimmed = cleaned.trim().trim_matches('.');
+    if trimmed.is_empty() {
+        "Untitled".to_string()
+    } else {
+        trimmed.chars().take(80).collect()
+    }
+}
+
+fn sanitize_folder(folder: &str) -> String {
+    folder
+        .split(['/', '\\'])
+        .map(|s| s.trim())
+        .filter(|s| !s.is_empty() && *s != "." && *s != "..")
+        .map(sanitize_path_segment)
+        .collect::<Vec<_>>()
+        .join("/")
+}
+
+fn read_registry_list() -> Vec<WorkspaceRecordDto> {
+    let Ok(path) = workspaces_registry_path() else {
+        return Vec::new();
+    };
+    let Ok(raw) = fs::read_to_string(path) else {
+        return Vec::new();
+    };
+    serde_json::from_str::<Vec<WorkspaceRecordDto>>(&raw).unwrap_or_default()
+}
+
+fn write_registry_list(list: &[WorkspaceRecordDto]) -> Result<(), String> {
+    let path = workspaces_registry_path()?;
+    let tmp = path.with_extension("json.tmp");
+    let json = serde_json::to_string_pretty(list)
+        .map_err(|e| format!("Failed to serialize registry: {}", e))?;
+    {
+        let mut f = fs::File::create(&tmp).map_err(|e| format!("Create tmp failed: {}", e))?;
+        f.write_all(json.as_bytes())
+            .map_err(|e| format!("Write tmp failed: {}", e))?;
+        f.sync_all()
+            .map_err(|e| format!("Sync tmp failed: {}", e))?;
+    }
+    fs::rename(&tmp, &path).map_err(|e| format!("Rename registry failed: {}", e))
 }
 
 #[tauri::command]
@@ -122,8 +298,47 @@ fn default_vault_path() -> Result<String, String> {
 }
 
 #[tauri::command]
-fn vault_open(vault_path: String) -> Result<VaultSnapshotDto, String> {
+fn workspace_list() -> Result<Vec<WorkspaceRecordDto>, String> {
+    Ok(read_registry_list())
+}
+
+#[tauri::command]
+fn workspace_upsert_registry(record: WorkspaceRecordDto) -> Result<Vec<WorkspaceRecordDto>, String> {
+    let mut list = read_registry_list();
+    if let Some(existing) = list.iter_mut().find(|w| w.id == record.id) {
+        *existing = record;
+    } else {
+        list.insert(0, record);
+    }
+    write_registry_list(&list)?;
+    Ok(list)
+}
+
+#[tauri::command]
+fn workspace_remove_registry(id: String) -> Result<Vec<WorkspaceRecordDto>, String> {
+    let mut list = read_registry_list();
+    list.retain(|w| w.id != id);
+    write_registry_list(&list)?;
+    Ok(list)
+}
+
+#[tauri::command]
+fn workspace_reveal_in_os(path: String) -> Result<(), String> {
+    let target = PathBuf::from(&path);
+    if !target.exists() {
+        return Err(format!("Path does not exist: {}", path));
+    }
+    open_path_in_os(&target)
+}
+
+#[tauri::command]
+fn vault_open(
+    vault_path: String,
+    attachments_dir: Option<String>,
+) -> Result<VaultSnapshotDto, String> {
     let vault = Vault::open(&vault_path).map_err(|e| format!("Failed to open vault: {:?}", e))?;
+    set_active_vault_root(vault.root());
+
     let files = vault
         .list_markdown_files()
         .map_err(|e| format!("Failed to scan vault: {:?}", e))?;
@@ -152,6 +367,8 @@ fn vault_open(vault_path: String) -> Result<VaultSnapshotDto, String> {
                     .map(|d| d.as_millis() as u64)
                     .unwrap_or(0);
 
+                let created_at = parsed.frontmatter.created_at.unwrap_or(updated_at);
+
                 notes.push(DiskNoteDto {
                     id: parsed.frontmatter.id,
                     title: parsed.frontmatter.title,
@@ -160,7 +377,12 @@ fn vault_open(vault_path: String) -> Result<VaultSnapshotDto, String> {
                     status: parsed.frontmatter.status,
                     tags: parsed.frontmatter.tags,
                     body: parsed.body,
+                    favorite: parsed.frontmatter.favorite,
+                    icon: parsed.frontmatter.icon,
+                    created_at,
                     updated_at,
+                    trashed_at: parsed.frontmatter.trashed_at,
+                    properties: parsed.frontmatter.extra,
                 });
             }
             Err(_) => {
@@ -169,36 +391,72 @@ fn vault_open(vault_path: String) -> Result<VaultSnapshotDto, String> {
         }
     }
 
-    let canvas_path = vault.root().join(".loreweft").join("canvas.json");
-    let canvas_json = fs::read_to_string(canvas_path).ok();
+    let meta_dir = vault.root().join(".loreweft");
+    let manifest_json = fs::read_to_string(meta_dir.join("workspace.json")).ok();
+    let boards_json = fs::read_to_string(meta_dir.join("boards.json")).ok();
+    let canvas_json = fs::read_to_string(meta_dir.join("canvas.json")).ok();
+    let collections_json = fs::read_to_string(meta_dir.join("collections.json")).ok();
+
+    let att_dir = attachments_dir.unwrap_or_else(|| "Assets".to_string());
+    let attachments = list_attachments(&vault, &att_dir)
+        .unwrap_or_default()
+        .into_iter()
+        .map(AttachmentDto::from)
+        .collect();
 
     Ok(VaultSnapshotDto {
         vault_path,
+        manifest_json,
         notes,
+        boards_json,
         canvas_json,
+        collections_json,
+        attachments,
     })
 }
 
 #[tauri::command]
 fn vault_save_note(
     vault_path: String,
-    rel_path: String,
+    previous_rel_path: Option<String>,
     note: SaveNotePayload,
-) -> Result<(), String> {
+) -> Result<String, String> {
     let vault = Vault::open(&vault_path).map_err(|e| format!("Failed to open vault: {:?}", e))?;
+    let clean_folder = sanitize_folder(&note.folder);
+    let clean_stem = sanitize_path_segment(&note.title);
+    let prev_path = previous_rel_path.as_deref().map(Path::new);
+
+    let next_rel = vault
+        .allocate_unique_rel_path(&clean_folder, &clean_stem, "md", prev_path)
+        .map_err(|e| format!("Failed to allocate unique path: {:?}", e))?;
+
     let parsed = ParsedNote {
         frontmatter: NoteFrontmatter {
             id: note.id,
             title: note.title,
             status: note.status,
             tags: note.tags,
-            extra: BTreeMap::new(),
+            favorite: note.favorite,
+            icon: note.icon,
+            created_at: note.created_at,
+            trashed_at: note.trashed_at,
+            extra: note.properties,
         },
         body: note.body,
     };
+
     vault
-        .write_note_atomic(Path::new(&rel_path), &parsed)
-        .map_err(|e| format!("Failed to save note atomically: {:?}", e))
+        .write_note_atomic(&next_rel, &parsed)
+        .map_err(|e| format!("Failed to save note atomically: {:?}", e))?;
+
+    let next_rel_str = next_rel.to_string_lossy().replace('\\', "/");
+    if let Some(prev) = previous_rel_path {
+        if prev != next_rel_str {
+            let _ = vault.delete_note(Path::new(&prev));
+        }
+    }
+
+    Ok(next_rel_str)
 }
 
 #[tauri::command]
@@ -210,20 +468,113 @@ fn vault_delete_note(vault_path: String, rel_path: String) -> Result<(), String>
 }
 
 #[tauri::command]
+fn vault_save_workspace_meta(vault_path: String, manifest_json: String) -> Result<(), String> {
+    let vault = Vault::open(&vault_path).map_err(|e| format!("Failed to open vault: {:?}", e))?;
+    vault
+        .write_bytes_atomic(Path::new(".loreweft/workspace.json"), manifest_json.as_bytes())
+        .map_err(|e| format!("Failed to save workspace manifest: {:?}", e))
+}
+
+#[tauri::command]
+fn vault_save_boards(vault_path: String, boards_json: String) -> Result<(), String> {
+    let vault = Vault::open(&vault_path).map_err(|e| format!("Failed to open vault: {:?}", e))?;
+    vault
+        .write_bytes_atomic(Path::new(".loreweft/boards.json"), boards_json.as_bytes())
+        .map_err(|e| format!("Failed to save boards: {:?}", e))
+}
+
+#[tauri::command]
+fn vault_save_collections(vault_path: String, collections_json: String) -> Result<(), String> {
+    let vault = Vault::open(&vault_path).map_err(|e| format!("Failed to open vault: {:?}", e))?;
+    vault
+        .write_bytes_atomic(
+            Path::new(".loreweft/collections.json"),
+            collections_json.as_bytes(),
+        )
+        .map_err(|e| format!("Failed to save collections: {:?}", e))
+}
+
+#[tauri::command]
 fn vault_save_canvas(vault_path: String, canvas_json: String) -> Result<(), String> {
     let vault = Vault::open(&vault_path).map_err(|e| format!("Failed to open vault: {:?}", e))?;
-    let dir = vault.root().join(".loreweft");
-    fs::create_dir_all(&dir).map_err(|e| format!("Failed to create .loreweft dir: {}", e))?;
-    let target = dir.join("canvas.json");
-    let tmp = dir.join(format!(".canvas.{}.tmp", std::process::id()));
-    {
-        let mut f = fs::File::create(&tmp).map_err(|e| format!("Create tmp failed: {}", e))?;
-        f.write_all(canvas_json.as_bytes())
-            .map_err(|e| format!("Write tmp failed: {}", e))?;
-        f.sync_all()
-            .map_err(|e| format!("Sync tmp failed: {}", e))?;
+    vault
+        .write_bytes_atomic(Path::new(".loreweft/canvas.json"), canvas_json.as_bytes())
+        .map_err(|e| format!("Failed to save canvas: {:?}", e))
+}
+
+#[tauri::command]
+fn vault_save_attachment_bytes(
+    vault_path: String,
+    attachments_dir: String,
+    file_name: String,
+    bytes_b64: String,
+) -> Result<AttachmentDto, String> {
+    let vault = Vault::open(&vault_path).map_err(|e| format!("Failed to open vault: {:?}", e))?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(bytes_b64.as_bytes())
+        .map_err(|e| format!("Invalid base64 payload: {}", e))?;
+    let meta = save_attachment(&vault, &attachments_dir, &file_name, &bytes)
+        .map_err(|e| format!("Failed to save attachment: {:?}", e))?;
+    Ok(AttachmentDto::from(meta))
+}
+
+#[tauri::command]
+fn vault_import_attachment_file(
+    vault_path: String,
+    attachments_dir: String,
+    source_path: String,
+) -> Result<AttachmentDto, String> {
+    let vault = Vault::open(&vault_path).map_err(|e| format!("Failed to open vault: {:?}", e))?;
+    let src = PathBuf::from(&source_path);
+    let file_name = src
+        .file_name()
+        .and_then(|n| n.to_str())
+        .unwrap_or("attachment")
+        .to_string();
+    let bytes = fs::read(&src).map_err(|e| format!("Failed to read source file: {}", e))?;
+    let meta = save_attachment(&vault, &attachments_dir, &file_name, &bytes)
+        .map_err(|e| format!("Failed to save attachment: {:?}", e))?;
+    Ok(AttachmentDto::from(meta))
+}
+
+#[tauri::command]
+fn vault_read_attachment_b64(vault_path: String, rel_path: String) -> Result<String, String> {
+    let vault = Vault::open(&vault_path).map_err(|e| format!("Failed to open vault: {:?}", e))?;
+    let bytes = vault
+        .read_bytes(Path::new(&rel_path))
+        .map_err(|e| format!("Failed to read attachment: {:?}", e))?;
+    Ok(base64::engine::general_purpose::STANDARD.encode(bytes))
+}
+
+#[tauri::command]
+fn vault_list_attachments(
+    vault_path: String,
+    attachments_dir: String,
+) -> Result<Vec<AttachmentDto>, String> {
+    let vault = Vault::open(&vault_path).map_err(|e| format!("Failed to open vault: {:?}", e))?;
+    let list = list_attachments(&vault, &attachments_dir)
+        .map_err(|e| format!("Failed to list attachments: {:?}", e))?;
+    Ok(list.into_iter().map(AttachmentDto::from).collect())
+}
+
+#[tauri::command]
+fn vault_delete_attachment(vault_path: String, rel_path: String) -> Result<(), String> {
+    let vault = Vault::open(&vault_path).map_err(|e| format!("Failed to open vault: {:?}", e))?;
+    vault
+        .delete_note(Path::new(&rel_path))
+        .map_err(|e| format!("Failed to delete attachment: {:?}", e))
+}
+
+#[tauri::command]
+fn vault_open_attachment_external(vault_path: String, rel_path: String) -> Result<(), String> {
+    let vault = Vault::open(&vault_path).map_err(|e| format!("Failed to open vault: {:?}", e))?;
+    let full = vault
+        .resolve_safe_path(Path::new(&rel_path))
+        .map_err(|e| format!("Invalid attachment path: {:?}", e))?;
+    if !full.exists() {
+        return Err("Attachment file does not exist on disk".to_string());
     }
-    fs::rename(&tmp, &target).map_err(|e| format!("Rename canvas failed: {}", e))
+    open_path_in_os(&full)
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -236,6 +587,45 @@ pub fn run() {
 
     tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
+        .register_uri_scheme_protocol("loreweft-asset", |_ctx, request| {
+            let build_error = |status: u16, msg: &str| {
+                tauri::http::Response::builder()
+                    .status(status)
+                    .header("Content-Type", "text/plain; charset=utf-8")
+                    .header("Access-Control-Allow-Origin", "*")
+                    .body(msg.as_bytes().to_vec())
+                    .unwrap()
+            };
+
+            let Some(vault_root) = get_active_vault_root() else {
+                return build_error(404, "No active vault");
+            };
+
+            let raw_path = request.uri().path().trim_start_matches('/');
+            let decoded = percent_decode(raw_path);
+            if decoded.is_empty() {
+                return build_error(400, "Empty asset path");
+            }
+
+            let Ok(vault) = Vault::open(&vault_root) else {
+                return build_error(500, "Vault unavailable");
+            };
+            let Ok(full_path) = vault.resolve_safe_path(Path::new(&decoded)) else {
+                return build_error(403, "Forbidden path");
+            };
+            let Ok(bytes) = fs::read(&full_path) else {
+                return build_error(404, "Asset not found");
+            };
+
+            let mime = mime_from_path(&full_path);
+            tauri::http::Response::builder()
+                .status(200)
+                .header("Content-Type", mime)
+                .header("Access-Control-Allow-Origin", "*")
+                .header("Cache-Control", "public, max-age=3600")
+                .body(bytes)
+                .unwrap()
+        })
         .setup(move |app| {
             #[cfg(unix)]
             if let Some(listener) = instance_listener {
@@ -310,10 +700,23 @@ pub fn run() {
         })
         .invoke_handler(tauri::generate_handler![
             default_vault_path,
+            workspace_list,
+            workspace_upsert_registry,
+            workspace_remove_registry,
+            workspace_reveal_in_os,
             vault_open,
             vault_save_note,
             vault_delete_note,
+            vault_save_workspace_meta,
+            vault_save_boards,
+            vault_save_collections,
             vault_save_canvas,
+            vault_save_attachment_bytes,
+            vault_import_attachment_file,
+            vault_read_attachment_b64,
+            vault_list_attachments,
+            vault_delete_attachment,
+            vault_open_attachment_external,
             oauth::oauth_google_status,
             oauth::oauth_google_save_config,
             oauth::oauth_google_sign_in,

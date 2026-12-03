@@ -2,9 +2,33 @@ export type ThemeMode = "light" | "warm-light" | "dark" | "comfort-dark";
 
 export type FontPreset = "humanist" | "editorial" | "geometric" | "mono";
 
-export type WorkspaceMode = "page" | "canvas" | "collections" | "graph";
+export type WorkspaceMode = "page" | "canvas" | "collections" | "graph" | "attachments";
 
 export type NoteStatus = "backlog" | "in-progress" | "done";
+
+export type WorkspaceStorageKind = "local-folder" | "browser-local";
+
+export interface WorkspaceRecord {
+  id: string;
+  name: string;
+  icon: string;
+  accentColor: string;
+  storageKind: WorkspaceStorageKind;
+  path: string | null;
+  attachmentsDir: string;
+  pinned: boolean;
+  createdAt: number;
+  lastOpenedAt: number;
+}
+
+export interface VaultAttachment {
+  hash: string;
+  relPath: string;
+  fileName: string;
+  mimeType: string;
+  sizeBytes: number;
+  createdAt: number;
+}
 
 export interface VaultNote {
   id: string;
@@ -30,7 +54,15 @@ export interface NoteCheckpoint {
   createdAt: number;
 }
 
-export type CanvasNodeType = "note" | "sticky" | "shape" | "text" | "frame" | "stroke";
+export type CanvasNodeType =
+  | "note"
+  | "sticky"
+  | "shape"
+  | "text"
+  | "frame"
+  | "stroke"
+  | "image"
+  | "file";
 export type ShapeKind = "rect" | "roundedRect" | "ellipse" | "diamond" | "triangle";
 export type RenderStyle = "general" | "scribbled";
 export type StrokeStyle = "solid" | "dashed" | "none";
@@ -66,6 +98,11 @@ export interface CanvasNode {
   points?: Array<[number, number, number?]>;
   collapsed?: boolean;
   presentationOrder?: number;
+  /** Attachment fields for image/file canvas nodes */
+  attachmentPath?: string;
+  mimeType?: string;
+  fileName?: string;
+  sizeBytes?: number;
 }
 
 export interface CanvasEdge {
@@ -100,6 +137,18 @@ export interface SavedCollection {
   filterFolder?: string;
   onlyFavorites?: boolean;
   viewMode: "table" | "kanban";
+}
+
+export interface WorkspaceSnapshotData {
+  workspaceId: string;
+  notes: VaultNote[];
+  checkpoints: NoteCheckpoint[];
+  activeNoteId: string;
+  canvasBoards: CanvasBoard[];
+  activeCanvasBoardId: string;
+  savedCollections: SavedCollection[];
+  attachments: VaultAttachment[];
+  updatedAt: number;
 }
 
 export interface TypographySettings {

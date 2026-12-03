@@ -4,6 +4,9 @@ import {
   Calendar,
   CheckSquare,
   Code2,
+  FileAudio,
+  FileImage,
+  FileText,
   Heading1,
   Heading2,
   Heading3,
@@ -12,19 +15,26 @@ import {
   List,
   ListOrdered,
   Minus,
+  Paperclip,
   Quote,
   Table,
   Type,
 } from "lucide-react";
 
+export type MediaUploadKind = "all" | "image" | "pdf" | "audio";
+
 export interface SlashCommandItem {
   id: string;
   label: string;
   desc: string;
-  group: "Basic" | "Structured" | "Knowledge";
+  group: "Basic" | "Media" | "Structured" | "Knowledge";
   keywords: string[];
   icon: typeof Type;
-  run: (editor: Editor, onOpenWikilink: () => void) => void;
+  run: (
+    editor: Editor,
+    onOpenWikilink: () => void,
+    onUploadMedia?: (kind: MediaUploadKind) => void
+  ) => void;
 }
 
 export const SLASH_COMMANDS: SlashCommandItem[] = [
@@ -234,6 +244,42 @@ export const SLASH_COMMANDS: SlashCommandItem[] = [
       onOpenWikilink();
     },
   },
+  {
+    id: "upload-image",
+    label: "Image",
+    desc: "Upload & embed an image from disk",
+    group: "Media",
+    keywords: ["image", "img", "photo", "picture", "png", "jpg", "upload"],
+    icon: FileImage,
+    run: (_e, _w, onUploadMedia) => onUploadMedia?.("image"),
+  },
+  {
+    id: "upload-pdf",
+    label: "PDF Document",
+    desc: "Attach & preview a PDF document",
+    group: "Media",
+    keywords: ["pdf", "document", "doc", "upload"],
+    icon: FileText,
+    run: (_e, _w, onUploadMedia) => onUploadMedia?.("pdf"),
+  },
+  {
+    id: "upload-audio",
+    label: "Audio / Video",
+    desc: "Attach an audio memo or video recording",
+    group: "Media",
+    keywords: ["audio", "video", "voice", "mp3", "mp4", "media", "upload"],
+    icon: FileAudio,
+    run: (_e, _w, onUploadMedia) => onUploadMedia?.("audio"),
+  },
+  {
+    id: "upload-file",
+    label: "File Attachment",
+    desc: "Upload any file into workspace Assets/",
+    group: "Media",
+    keywords: ["file", "attach", "attachment", "upload", "zip", "csv"],
+    icon: Paperclip,
+    run: (_e, _w, onUploadMedia) => onUploadMedia?.("all"),
+  },
 ];
 
 interface SlashMenuProps {
@@ -244,6 +290,7 @@ interface SlashMenuProps {
   slashRange: { from: number; to: number } | null;
   onClose: () => void;
   onOpenWikilink: () => void;
+  onUploadMedia?: (kind: MediaUploadKind) => void;
 }
 
 export function SlashMenu({
@@ -254,6 +301,7 @@ export function SlashMenu({
   slashRange,
   onClose,
   onOpenWikilink,
+  onUploadMedia,
 }: SlashMenuProps) {
   const [selectedIndex, setSelectedIndex] = useState(0);
   const menuRef = useRef<HTMLDivElement>(null);
@@ -283,7 +331,7 @@ export function SlashMenu({
     if (slashRange) {
       editor.chain().focus().deleteRange(slashRange).run();
     }
-    item.run(editor, onOpenWikilink);
+    item.run(editor, onOpenWikilink, onUploadMedia);
     onClose();
   };
 
@@ -315,7 +363,12 @@ export function SlashMenu({
 
   if (!open) return null;
 
-  const groups: Array<"Basic" | "Structured" | "Knowledge"> = ["Basic", "Structured", "Knowledge"];
+  const groups: Array<"Basic" | "Media" | "Structured" | "Knowledge"> = [
+    "Basic",
+    "Media",
+    "Structured",
+    "Knowledge",
+  ];
   let flatIdx = -1;
 
   const clampedTop = Math.max(12, Math.min(position.top + 8, window.innerHeight - 360));

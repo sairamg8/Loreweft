@@ -11,6 +11,7 @@ interface PositionedNode {
 
 export function GraphView() {
   const { notes, activeNoteId, theme, setActiveNote } = useVaultStore();
+  const liveNotes = notes.filter((n) => !n.trashedAt);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const nodesRef = useRef<PositionedNode[]>([]);
   const draggingRef = useRef<{ id: string; moved: boolean } | null>(null);
@@ -22,10 +23,10 @@ export function GraphView() {
     const radius = Math.min(width, height) * 0.3;
     const existing = new Map(nodesRef.current.map((n) => [n.id, n]));
 
-    nodesRef.current = notes.map((n, idx) => {
+    nodesRef.current = liveNotes.map((n, idx) => {
       const prev = existing.get(n.id);
       if (prev) return { ...prev, title: n.title };
-      const angle = (idx / Math.max(1, notes.length)) * Math.PI * 2 - Math.PI / 2;
+      const angle = (idx / Math.max(1, liveNotes.length)) * Math.PI * 2 - Math.PI / 2;
       return {
         id: n.id,
         title: n.title,
@@ -33,7 +34,7 @@ export function GraphView() {
         y: cy + Math.sin(angle) * radius,
       };
     });
-  }, [notes]);
+  }, [liveNotes]);
 
   const draw = useCallback(() => {
     const canvas = canvasRef.current;
@@ -59,7 +60,7 @@ export function GraphView() {
     const border = cs.getPropertyValue("--border-strong").trim();
 
     // Draw edges (highlight edges connected to hovered node)
-    notes.forEach((src) => {
+    liveNotes.forEach((src) => {
       const srcPos = positioned.find((p) => p.id === src.id);
       if (!srcPos) return;
       extractWikilinks(src.body).forEach((targetTitle) => {
@@ -90,7 +91,7 @@ export function GraphView() {
       ctx.textAlign = "center";
       ctx.fillText(p.title, p.x, p.y + 24);
     });
-  }, [notes, activeNoteId, theme, hoveredId, ensurePositions]);
+  }, [liveNotes, activeNoteId, theme, hoveredId, ensurePositions]);
 
   useEffect(() => {
     draw();

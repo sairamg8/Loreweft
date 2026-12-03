@@ -30,6 +30,9 @@ interface SyncModalProps {
 
 export function SyncModal({ open, onClose }: SyncModalProps) {
   const {
+    workspaces,
+    activeWorkspaceId,
+    attachments,
     gdriveAccessToken,
     vaultPassphrase,
     sync,
@@ -39,6 +42,8 @@ export function SyncModal({ open, onClose }: SyncModalProps) {
     exportEncryptedBackup,
     importEncryptedBackup,
   } = useVaultStore();
+
+  const activeWs = workspaces.find((w) => w.id === activeWorkspaceId) ?? workspaces[0];
 
   const desktopMode = isDesktopRuntime();
   const [token, setToken] = useState(gdriveAccessToken);
@@ -230,8 +235,13 @@ export function SyncModal({ open, onClose }: SyncModalProps) {
         </div>
 
         <p style={{ margin: 0, fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.55 }}>
-          Your notes and canvas are encrypted locally with <code>PBKDF2-SHA256 + AES-256-GCM</code> before
-          leaving your device. Your passphrase stays in RAM only.
+          Syncing workspace{" "}
+          <strong>
+            {activeWs?.icon ?? "🧭"} {activeWs?.name ?? "Personal Lore"}
+          </strong>{" "}
+          ({attachments.length} attachment{attachments.length === 1 ? "" : "s"}). Notes, boards, and
+          deduplicated media blobs are encrypted locally with <code>PBKDF2-SHA256 + AES-256-GCM</code>{" "}
+          and merged safely with conflict preservation.
         </p>
 
         {/* Desktop Native One-Click Google OAuth 2.0 + PKCE */}

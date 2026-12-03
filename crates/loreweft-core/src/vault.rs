@@ -17,6 +17,15 @@ impl From<io::Error> for VaultError {
     }
 }
 
+fn fnv1a_hex(input: &str) -> String {
+    let mut hash: u64 = 0xcbf29ce484222325;
+    for byte in input.as_bytes() {
+        hash ^= *byte as u64;
+        hash = hash.wrapping_mul(0x100000001b3);
+    }
+    format!("{:016x}", hash)
+}
+
 /// Manages a local-first Markdown vault directory with safe path resolution and atomic persistence.
 pub struct Vault {
     root: PathBuf,
@@ -34,8 +43,9 @@ impl Vault {
         &self.root
     }
 
-    /// Resolves a vault-relative path safely, rejecting absolute paths and `..` traversal.
-    fn resolve_safe_path(&self, rel_path: &Path) -> Result<PathBuf, VaultError> {
+    /// Resolves a vault-relative path safely, rejecting absolute paths, `..` traversal,
+    /// and symlink escapes outside the vault root.
+    pub fn resolve_safe_path(&self, rel_path: &Path) -> Result<PathBuf, VaultError> {
         if rel_path.as_os_str().is_empty() || rel_path.is_absolute() {
             return Err(VaultError::InvalidPath(format!(
                 "Path must be non-empty and relative: {:?}",
@@ -53,7 +63,20 @@ impl Vault {
                 _ => {}
             }
         }
-        Ok(self.root.join(rel_path))
+        let joined = self.root.join(rel_path);
+        if joined.exists() {
+            if let (Ok(canon_root), Ok(canon_target)) =
+                (fs::canonicalize(&self.root), fs::canonicalize(&joined))
+            {
+                if !canon_target.starts_with(&canon_root) {
+                    return Err(VaultError::InvalidPath(format!(
+                        "Symlink escape rejected: {:?}",
+                        rel_path
+                    )));
+                }
+            }
+        }
+        Ok(joined)
     }
 
     /// Recursively lists all `.md` note paths relative to the vault root (skipping hidden dirs).
@@ -84,7 +107,7 @@ impl Vault {
         Ok(())
     }
 
-    /// Reads and parses a note by vault-relative path.
+    /// Reads and parses a note by vault-relative path with collision-free path-hashed fallback IDs.
     pub fn read_note(&self, rel_path: &Path) -> Result<ParsedNote, VaultError> {
         let full = self.resolve_safe_path(rel_path)?;
         let raw = fs::read_to_string(&full)?;
@@ -92,12 +115,13 @@ impl Vault {
             .file_stem()
             .and_then(|s| s.to_str())
             .unwrap_or("Untitled");
-        let fallback_id = format!("note_{}", fallback_title.to_lowercase().replace(' ', "_"));
+        let norm_rel = rel_path.to_string_lossy().replace('\\', "/");
+        let fallback_id = format!("note_{}", fnv1a_hex(&norm_rel));
         Ok(parse_note(&raw, &fallback_id, fallback_title))
     }
 
-    /// Atomically writes a note to disk (unique `tmp` + `sync_all` + `rename`) for crash safety.
-    pub fn write_note_atomic(&self, rel_path: &Path, note: &ParsedNote) -> Result<(), VaultError> {
+    /// Atomically writes arbitrary bytes to a vault-relative path (`tmp` + `sync_all` + `rename`).
+    pub fn write_bytes_atomic(&self, rel_path: &Path, bytes: &[u8]) -> Result<(), VaultError> {
         let full = self.resolve_safe_path(rel_path)?;
         let parent = full.parent().ok_or_else(|| {
             VaultError::InvalidPath(format!("Missing parent directory for {:?}", rel_path))
@@ -107,7 +131,7 @@ impl Vault {
         let file_name = full
             .file_name()
             .and_then(|n| n.to_str())
-            .unwrap_or("note");
+            .unwrap_or("file");
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -119,23 +143,77 @@ impl Vault {
             nanos
         ));
 
-        let content = serialize_note(note);
         {
             let mut f = fs::File::create(&tmp)?;
-            f.write_all(content.as_bytes())?;
+            f.write_all(bytes)?;
             f.sync_all()?;
         }
         fs::rename(&tmp, &full)?;
         Ok(())
     }
 
-    /// Safely deletes a note by vault-relative path, rejecting traversal attempts.
+    /// Reads raw bytes from a vault-relative path.
+    pub fn read_bytes(&self, rel_path: &Path) -> Result<Vec<u8>, VaultError> {
+        let full = self.resolve_safe_path(rel_path)?;
+        Ok(fs::read(full)?)
+    }
+
+    /// Atomically writes a note to disk (unique `tmp` + `sync_all` + `rename`) for crash safety.
+    pub fn write_note_atomic(&self, rel_path: &Path, note: &ParsedNote) -> Result<(), VaultError> {
+        let content = serialize_note(note);
+        self.write_bytes_atomic(rel_path, content.as_bytes())
+    }
+
+    /// Safely deletes a file by vault-relative path, rejecting traversal attempts.
     pub fn delete_note(&self, rel_path: &Path) -> Result<(), VaultError> {
         let full = self.resolve_safe_path(rel_path)?;
         if full.exists() {
             fs::remove_file(&full)?;
         }
         Ok(())
+    }
+
+    /// Allocates a collision-free relative path inside `folder` (appending ` 2`, ` 3`, ... if occupied
+    /// by a different file than `current_rel`).
+    pub fn allocate_unique_rel_path(
+        &self,
+        folder: &str,
+        stem: &str,
+        ext: &str,
+        current_rel: Option<&Path>,
+    ) -> Result<PathBuf, VaultError> {
+        let clean_stem = if stem.trim().is_empty() {
+            "Untitled"
+        } else {
+            stem.trim()
+        };
+        let clean_ext = ext.trim_start_matches('.');
+        let base_dir = if folder.trim().is_empty() {
+            PathBuf::new()
+        } else {
+            PathBuf::from(folder.trim())
+        };
+
+        for idx in 1..10_000u32 {
+            let file_name = if idx == 1 {
+                format!("{}.{}", clean_stem, clean_ext)
+            } else {
+                format!("{} {}.{}", clean_stem, idx, clean_ext)
+            };
+            let candidate = base_dir.join(&file_name);
+            let full = self.resolve_safe_path(&candidate)?;
+            if !full.exists() {
+                return Ok(candidate);
+            }
+            if let Some(cur) = current_rel {
+                if cur == candidate.as_path() {
+                    return Ok(candidate);
+                }
+            }
+        }
+        Err(VaultError::InvalidPath(
+            "Unable to allocate unique filename".to_string(),
+        ))
     }
 }
 
@@ -146,7 +224,7 @@ mod tests {
     use std::collections::BTreeMap;
 
     #[test]
-    fn atomic_write_scan_and_reject_path_traversal() {
+    fn atomic_write_scan_unique_paths_and_reject_traversal() {
         let dir = std::env::temp_dir().join(format!("loreweft_test_{}", std::process::id()));
         let _ = fs::remove_dir_all(&dir);
         let vault = Vault::open(&dir).expect("open vault");
@@ -157,6 +235,10 @@ mod tests {
                 title: "Atomic Note".into(),
                 status: "done".into(),
                 tags: vec!["rust".into()],
+                favorite: true,
+                icon: Some("📝".into()),
+                created_at: Some(12345),
+                trashed_at: None,
                 extra: BTreeMap::new(),
             },
             body: "Hello from atomic write.".into(),
@@ -165,11 +247,33 @@ mod tests {
         let rel = Path::new("Projects/Atomic Note.md");
         vault.write_note_atomic(rel, &note).expect("atomic write");
 
+        let next = vault
+            .allocate_unique_rel_path("Projects", "Atomic Note", "md", None)
+            .expect("unique path");
+        assert_eq!(next, PathBuf::from("Projects/Atomic Note 2.md"));
+
+        let same = vault
+            .allocate_unique_rel_path("Projects", "Atomic Note", "md", Some(rel))
+            .expect("same path");
+        assert_eq!(same, rel.to_path_buf());
+
         let files = vault.list_markdown_files().expect("list files");
         assert_eq!(files, vec![rel.to_path_buf()]);
 
         let loaded = vault.read_note(rel).expect("read back");
         assert_eq!(loaded.frontmatter.id, "01TESTID");
+        assert!(loaded.frontmatter.favorite);
+
+        // Two READMEs in different folders produce distinct fallback IDs
+        vault
+            .write_bytes_atomic(Path::new("A/README.md"), b"# A")
+            .expect("write A");
+        vault
+            .write_bytes_atomic(Path::new("B/README.md"), b"# B")
+            .expect("write B");
+        let a = vault.read_note(Path::new("A/README.md")).expect("read A");
+        let b = vault.read_note(Path::new("B/README.md")).expect("read B");
+        assert_ne!(a.frontmatter.id, b.frontmatter.id);
 
         assert!(matches!(
             vault.write_note_atomic(Path::new("../escape.md"), &note),

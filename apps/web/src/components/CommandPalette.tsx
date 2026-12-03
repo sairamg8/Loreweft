@@ -9,7 +9,17 @@ interface CommandPaletteProps {
 }
 
 export function CommandPalette({ open, onClose, onOpenSync }: CommandPaletteProps) {
-  const { notes, setActiveNote, setMode, setTheme, openDailyNote, createNote } = useVaultStore();
+  const {
+    workspaces,
+    activeWorkspaceId,
+    notes,
+    switchWorkspace,
+    setActiveNote,
+    setMode,
+    setTheme,
+    openDailyNote,
+    createNote,
+  } = useVaultStore();
   const [query, setQuery] = useState("");
   const [selectedIndex, setSelectedIndex] = useState(0);
   const inputRef = useRef<HTMLInputElement>(null);
@@ -24,8 +34,9 @@ export function CommandPalette({ open, onClose, onOpenSync }: CommandPaletteProp
   }, [open]);
 
   const q = query.trim().toLowerCase();
+  const liveNotes = notes.filter((n) => !n.trashedAt);
   const items = [
-    ...notes
+    ...liveNotes
       .map((n) => {
         const inTitle = n.title.toLowerCase().includes(q);
         const inTags = n.tags.some((t) => t.toLowerCase().includes(q));
@@ -49,10 +60,19 @@ export function CommandPalette({ open, onClose, onOpenSync }: CommandPaletteProp
     ...[
       { id: "cmd-daily", label: "Open Today's Daily Note", sub: "Command · ⌘D", run: () => openDailyNote() },
       { id: "cmd-new", label: "Create New Note", sub: "Command", run: () => createNote("Projects", "Untitled Note") },
+      { id: "cmd-files", label: "Open Files & Attachment Manager", sub: "View · Upload / Orphans", run: () => setMode("attachments") },
       { id: "cmd-sync", label: "Google Drive E2EE Sync & Backups", sub: "Sync Settings", run: () => onOpenSync() },
       { id: "cmd-canvas", label: "Switch to Infinite Canvas", sub: "View", run: () => setMode("canvas") },
       { id: "cmd-col", label: "Switch to Collections (Table / Kanban)", sub: "View", run: () => setMode("collections") },
       { id: "cmd-graph", label: "Switch to Knowledge Graph", sub: "View", run: () => setMode("graph") },
+      ...workspaces
+        .filter((w) => w.id !== activeWorkspaceId)
+        .map((w) => ({
+          id: `ws-${w.id}`,
+          label: `Switch Workspace: ${w.icon} ${w.name}`,
+          sub: w.storageKind === "local-folder" ? "Local Folder Vault" : "Browser Workspace",
+          run: () => void switchWorkspace(w.id),
+        })),
       ...THEME_OPTIONS.map((t) => ({
         id: `theme-${t.id}`,
         label: `Theme: ${t.label}`,

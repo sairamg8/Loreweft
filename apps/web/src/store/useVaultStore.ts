@@ -1,24 +1,58 @@
 import { create } from "zustand";
 import { persist } from "zustand/middleware";
 import {
+  registerCachedBlobUrl,
+  revokeAssetUrl,
+  revokeWorkspaceObjectUrls,
+} from "../lib/assetResolver";
+import {
   decryptVaultPayload,
   encryptVaultPayload,
+  mergeNotesSafely,
+  pullEncryptedBlobFromDrive,
   pullEncryptedVaultFromDrive,
+  pushEncryptedBlobToDrive,
   pushEncryptedVaultToDrive,
   type EncryptedEnvelope,
 } from "../lib/gdriveSync";
 import {
+  idbDeleteAttachment,
+  idbDeleteWorkspaceRecord,
+  idbGetAttachmentBlob,
+  idbGetWorkspace,
+  idbListAttachments,
+  idbListWorkspaceRecords,
+  idbPutWorkspace,
+  idbPutWorkspaceRecord,
+  idbSaveAttachment,
+  idbSaveAttachmentAtExactPath,
+} from "../lib/indexedDbStorage";
+import {
   computeNoteRelPath,
+  deleteDiskAttachment,
   deleteDiskNote,
   dtoToVaultNote,
   getDefaultVaultPath,
   getDesktopGoogleAccessToken,
   getDesktopGoogleOAuthStatus,
+  importDiskAttachmentFile,
   isDesktopRuntime,
+  listDesktopWorkspaces,
+  listDiskAttachments,
+  openDiskAttachmentExternal,
   openDiskVault,
+  pickFilesForUpload,
   pickVaultFolder,
+  readDiskAttachmentBytes,
+  removeDesktopWorkspace,
+  revealPathInOs,
+  saveDiskAttachmentBytes,
+  saveDiskBoards,
   saveDiskCanvas,
+  saveDiskCollections,
   saveDiskNote,
+  saveDiskWorkspaceMeta,
+  upsertDesktopWorkspace,
 } from "../lib/nativeVault";
 import type {
   CanvasBoard,
@@ -33,48 +67,32 @@ import type {
   SyncState,
   ThemeMode,
   TypographySettings,
+  VaultAttachment,
   VaultNote,
   WorkspaceMode,
+  WorkspaceRecord,
+  WorkspaceSnapshotData,
+  WorkspaceStorageKind,
 } from "../types/vault";
 
+// ── Pending write queues (flushed cleanly before every workspace switch) ──
 const diskSaveTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const pendingDiskNotes = new Map<string, { vaultPath: string; note: VaultNote }>();
 const noteDiskPathMap = new Map<string, string>();
-let diskCanvasTimer: ReturnType<typeof setTimeout> | null = null;
-
-function scheduleDiskCanvasSave(
-  vaultPath: string | null,
-  nodes: CanvasNode[],
-  edges: CanvasEdge[]
-) {
-  if (!vaultPath || !isDesktopRuntime()) return;
-  if (diskCanvasTimer) clearTimeout(diskCanvasTimer);
-  diskCanvasTimer = setTimeout(() => {
-    diskCanvasTimer = null;
-    saveDiskCanvas(vaultPath, nodes, edges).catch(() => {});
-  }, 400);
-}
-
-function scheduleDiskNoteSave(vaultPath: string | null, note: VaultNote) {
-  if (!vaultPath || !isDesktopRuntime()) return;
-  const existing = diskSaveTimers.get(note.id);
-  if (existing) clearTimeout(existing);
-  const timer = setTimeout(() => {
-    diskSaveTimers.delete(note.id);
-    const prevRel = noteDiskPathMap.get(note.id);
-    saveDiskNote(vaultPath, note, prevRel)
-      .then((nextRel) => {
-        noteDiskPathMap.set(note.id, nextRel);
-      })
-      .catch(() => {
-        // Keep in-memory state intact if disk write fails transiently
-      });
-  }, 250);
-  diskSaveTimers.set(note.id, timer);
-}
+let diskBoardsTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingBoardsSave: { vaultPath: string; boards: CanvasBoard[]; activeBoardId: string } | null = null;
+let diskCollectionsTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingCollectionsSave: { vaultPath: string; collections: SavedCollection[] } | null = null;
+let idbSaveTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingIdbSnapshot: WorkspaceSnapshotData | null = null;
 
 function uid(prefix: string): string {
   const rand = Math.random().toString(36).slice(2, 6).toUpperCase();
   return `${prefix}${Date.now().toString(36).toUpperCase()}${rand}`;
+}
+
+export function selectLiveNotes(notes: VaultNote[]): VaultNote[] {
+  return notes.filter((n) => !n.trashedAt);
 }
 
 const now = Date.now();
@@ -92,12 +110,13 @@ const SEED_NOTES: VaultNote[] = [
 Loreweft fuses Obsidian's portable Markdown files with AFFiNE's spatial canvas and structured collections — working 100% offline across Desktop, Web, and Android.
 
 ## Core Pillars
-- **Local-First Durability:** Every note lives as a readable \`.md\` file backed by a fast local index and Loro CRDT oplog.
-- **Cross-Browser Google Drive Sync:** Encrypted deltas sync seamlessly through your own [[Google Drive E2EE Sync]] private app folder — zero vendor lock-in.
-- **Eye-Comfort Themes & Smooth Fonts:** Switch between Light, Warm Light, Dark, and Comfort Dark with tuned typography for hours of reading. See [[Typography & Reading Comfort]].
+- **Multi-Workspace Vaults:** Switch effortlessly between local folder vaults and browser workspaces with full isolation.
+- **Attachments & Media:** Drag-and-drop images, PDFs, audio, or files directly into notes or onto the Infinite Canvas.
+- **Cross-Browser Google Drive Sync:** Encrypted deltas and content-addressed blobs sync safely through [[Google Drive E2EE Sync]] — zero vendor lock-in.
+- **Eye-Comfort Themes & Smooth Fonts:** Switch between Light, Warm Light, Dark, and Comfort Dark. See [[Typography & Reading Comfort]].
 
-> [!tip] Desktop-First Hybrid Workflow
-> Type \`/\` anywhere for AFFiNE slash commands, highlight text for the floating formatting bar, click any [[Google Drive E2EE Sync]] wikilink to jump, or press \`Ctrl/Cmd + E\` to toggle raw Markdown Source.`,
+> [!tip] Hybrid Workflow
+> Type \`/\` anywhere for slash commands (including \`/image\`, \`/pdf\`, \`/file\`), paste screenshots with \`Ctrl/Cmd + V\`, or click any [[Google Drive E2EE Sync]] wikilink to jump.`,
   },
   {
     id: "01JE5X9K3P",
@@ -107,12 +126,12 @@ Loreweft fuses Obsidian's portable Markdown files with AFFiNE's spatial canvas a
     tags: ["sync", "security"],
     createdAt: now - 80_000_000,
     updatedAt: now - 600_000,
-    body: `## Zero-Knowledge Cross-Browser Sync
-Loreweft uses **Google Drive (\`appDataFolder\`)** as an encrypted transport layer so your personal workspace syncs across Desktop, Chrome/Firefox/Edge, and Android without a paid proprietary cloud.
+    body: `## Zero-Knowledge Cross-Device Sync
+Loreweft uses **Google Drive (\`appDataFolder\`)** as an encrypted transport layer so each workspace syncs independently across Desktop, Web, and Android without a paid proprietary cloud.
 
 ## Security Model
-- **Client-Side Encryption:** All notes and CRDT deltas are encrypted locally with \`PBKDF2-SHA256 + AES-256-GCM\` before upload.
-- **Offline Queue:** Edits made offline persist immediately on-device and flush automatically on reconnect.
+- **Client-Side Encryption:** Notes, boards, and deduplicated attachments are encrypted locally with \`PBKDF2-SHA256 + AES-256-GCM\` before upload.
+- **Safe 3-Way Merge:** Concurrent offline edits are merged cleanly with automatic conflict copies so nothing is silently overwritten.
 - **Encrypted Backups:** Export or import a zero-knowledge \`.loreweft.enc\` snapshot anytime from the Sync modal.
 
 Related: [[Loreweft Architecture]] and [[Local-First Software]].`,
@@ -148,24 +167,23 @@ Back to [[Loreweft Architecture]].`,
 1. Instant response — your device is the primary database.
 2. Offline is a normal operating state, not an error.
 3. Sync is layered cleanly on top via [[Google Drive E2EE Sync]].
-4. You own your plain-text Markdown and JSON Canvas files forever.
+4. You own your plain-text Markdown, attachments, and Canvas files forever.
 
 Referenced by [[Loreweft Architecture]].`,
   },
   {
     id: "01JE5X9K6V",
     folder: "Daily",
-    title: "2026-12-02",
+    title: "2026-12-03",
     status: "backlog",
     tags: ["daily"],
     createdAt: now - 18_000_000,
     updatedAt: now - 300_000,
     body: `## Today's Focus
-- [x] Finalize hybrid Obsidian + AFFiNE desktop architecture
-- [x] Ship 4 eye-comfort themes (Light, Warm Light, Dark, Comfort Dark)
-- [x] Upgrade editor to TipTap with \`/\` slash commands & bubble toolbar
+- [x] Ship multi-workspace vaults (Desktop + Web IndexedDB parity)
+- [x] Add drag-and-drop, clipboard paste & slash file uploads for notes and canvas
+- [x] Build Attachment Manager with usage backlinks & orphan cleanup
 - [ ] Connect Google Drive OAuth token in [[Google Drive E2EE Sync]]
-- [ ] Wrap desktop shell with Tauri v2, then port to Android
 
 ## Notes
 Testing Comfort Dark + Newsreader serif — zero eye strain.`,
@@ -179,8 +197,8 @@ const SEED_CANVAS_NODES: CanvasNode[] = [
   {
     id: "c4",
     type: "sticky",
-    title: "Desktop → Android",
-    text: "Every view (Page, Source .md, Canvas, Collections) mutates the exact same local-first vault model.",
+    title: "Workspaces + Media",
+    text: "Drag images or PDFs right onto this canvas or into any note. Everything saves cleanly inside your workspace.",
     x: 80,
     y: 320,
     w: 290,
@@ -191,19 +209,224 @@ const SEED_CANVAS_NODES: CanvasNode[] = [
 const SEED_CANVAS_EDGES: CanvasEdge[] = [
   { id: "e1", from: "c1", to: "c2", label: "E2EE sync" },
   { id: "e2", from: "c1", to: "c3", label: "4 themes" },
-  { id: "e3", from: "c4", to: "c1", label: "principles" },
+  { id: "e3", from: "c4", to: "c1", label: "local-first" },
 ];
 
+function makeDefaultCollections(): SavedCollection[] {
+  return [
+    { id: "col_all", name: "All Notes", filterStatus: "all", viewMode: "table" },
+    { id: "col_active", name: "In Progress", filterStatus: "in-progress", viewMode: "kanban" },
+    { id: "col_fav", name: "Favorites", onlyFavorites: true, viewMode: "table" },
+  ];
+}
+
+function makeDefaultBoard(seed = false): CanvasBoard {
+  return {
+    id: seed ? "board_arch" : uid("BRD"),
+    name: seed ? "Architecture" : "Main Canvas",
+    nodes: seed ? SEED_CANVAS_NODES : [],
+    edges: seed ? SEED_CANVAS_EDGES : [],
+    updatedAt: Date.now(),
+  };
+}
+
+function makeWelcomeNote(workspaceName: string): VaultNote {
+  const ts = Date.now();
+  return {
+    id: uid("01LW"),
+    folder: "Inbox",
+    title: `Welcome to ${workspaceName}`,
+    status: "in-progress",
+    tags: ["welcome"],
+    createdAt: ts,
+    updatedAt: ts,
+    icon: "✨",
+    body: `## ${workspaceName}\nThis is a fresh, isolated Loreweft workspace.\n\n- Type \`/\` to insert headings, callouts, images, PDFs, or files.\n- Paste screenshots directly with \`Ctrl/Cmd + V\`.\n- Drop files onto the **Infinite Canvas** or manage everything in **Files**.`,
+  };
+}
+
+const DEFAULT_WORKSPACE: WorkspaceRecord = {
+  id: "ws_default",
+  name: "Personal Lore",
+  icon: "🧭",
+  accentColor: "#d49b54",
+  storageKind: isDesktopRuntime() ? "local-folder" : "browser-local",
+  path: null,
+  attachmentsDir: "Assets",
+  pinned: true,
+  createdAt: now,
+  lastOpenedAt: now,
+};
+
+export const WORKSPACE_ACCENT_COLORS = [
+  "#d49b54",
+  "#4aa38b",
+  "#5b8def",
+  "#a371f7",
+  "#e06c75",
+  "#e5a93c",
+  "#3fb950",
+];
+
+export const WORKSPACE_ICONS = ["🧭", "📚", "🚀", "🧠", "🔬", "🎨", "💼", "🌿", "⚡", "🏛️"];
+
 interface SyncPayload {
+  workspaceId?: string;
   notes: VaultNote[];
+  canvasBoards?: CanvasBoard[];
+  activeCanvasBoardId?: string;
   canvasNodes: CanvasNode[];
   canvasEdges: CanvasEdge[];
+  savedCollections?: SavedCollection[];
+  attachments?: VaultAttachment[];
   exportedAt: number;
 }
 
+function scheduleDiskNoteSave(vaultPath: string | null, note: VaultNote) {
+  if (!vaultPath || !isDesktopRuntime()) return;
+  pendingDiskNotes.set(note.id, { vaultPath, note });
+  const existing = diskSaveTimers.get(note.id);
+  if (existing) clearTimeout(existing);
+  const timer = setTimeout(() => {
+    diskSaveTimers.delete(note.id);
+    const entry = pendingDiskNotes.get(note.id);
+    pendingDiskNotes.delete(note.id);
+    if (!entry) return;
+    const prevRel = noteDiskPathMap.get(entry.note.id);
+    saveDiskNote(entry.vaultPath, entry.note, prevRel)
+      .then((nextRel) => {
+        noteDiskPathMap.set(entry.note.id, nextRel);
+      })
+      .catch(() => {});
+  }, 250);
+  diskSaveTimers.set(note.id, timer);
+}
+
+function scheduleDiskBoardsSave(
+  vaultPath: string | null,
+  boards: CanvasBoard[],
+  activeBoardId: string
+) {
+  if (!vaultPath || !isDesktopRuntime()) return;
+  pendingBoardsSave = { vaultPath, boards, activeBoardId };
+  if (diskBoardsTimer) clearTimeout(diskBoardsTimer);
+  diskBoardsTimer = setTimeout(() => {
+    diskBoardsTimer = null;
+    const pending = pendingBoardsSave;
+    pendingBoardsSave = null;
+    if (!pending) return;
+    const active = pending.boards.find((b) => b.id === pending.activeBoardId) ?? pending.boards[0];
+    saveDiskBoards(pending.vaultPath, pending.boards).catch(() => {});
+    if (active) {
+      saveDiskCanvas(pending.vaultPath, active.nodes, active.edges).catch(() => {});
+    }
+  }, 350);
+}
+
+function scheduleDiskCollectionsSave(vaultPath: string | null, collections: SavedCollection[]) {
+  if (!vaultPath || !isDesktopRuntime()) return;
+  pendingCollectionsSave = { vaultPath, collections };
+  if (diskCollectionsTimer) clearTimeout(diskCollectionsTimer);
+  diskCollectionsTimer = setTimeout(() => {
+    diskCollectionsTimer = null;
+    const pending = pendingCollectionsSave;
+    pendingCollectionsSave = null;
+    if (!pending) return;
+    saveDiskCollections(pending.vaultPath, pending.collections).catch(() => {});
+  }, 300);
+}
+
+function scheduleIdbWorkspaceSave(snapshot: WorkspaceSnapshotData) {
+  pendingIdbSnapshot = snapshot;
+  if (idbSaveTimer) clearTimeout(idbSaveTimer);
+  idbSaveTimer = setTimeout(() => {
+    idbSaveTimer = null;
+    const snap = pendingIdbSnapshot;
+    pendingIdbSnapshot = null;
+    if (!snap) return;
+    idbPutWorkspace(snap).catch(() => {});
+  }, 250);
+}
+
+async function flushAllPendingWrites(): Promise<void> {
+  // 1. Flush notes to disk
+  const notePromises: Promise<void>[] = [];
+  for (const [noteId, timer] of diskSaveTimers.entries()) {
+    clearTimeout(timer);
+    diskSaveTimers.delete(noteId);
+  }
+  for (const [noteId, entry] of pendingDiskNotes.entries()) {
+    pendingDiskNotes.delete(noteId);
+    const prevRel = noteDiskPathMap.get(noteId);
+    notePromises.push(
+      saveDiskNote(entry.vaultPath, entry.note, prevRel)
+        .then((nextRel) => {
+          noteDiskPathMap.set(noteId, nextRel);
+        })
+        .catch(() => {})
+    );
+  }
+
+  // 2. Flush boards
+  if (diskBoardsTimer) {
+    clearTimeout(diskBoardsTimer);
+    diskBoardsTimer = null;
+  }
+  if (pendingBoardsSave) {
+    const p = pendingBoardsSave;
+    pendingBoardsSave = null;
+    const active = p.boards.find((b) => b.id === p.activeBoardId) ?? p.boards[0];
+    notePromises.push(saveDiskBoards(p.vaultPath, p.boards).catch(() => {}));
+    if (active) {
+      notePromises.push(saveDiskCanvas(p.vaultPath, active.nodes, active.edges).catch(() => {}));
+    }
+  }
+
+  // 3. Flush collections
+  if (diskCollectionsTimer) {
+    clearTimeout(diskCollectionsTimer);
+    diskCollectionsTimer = null;
+  }
+  if (pendingCollectionsSave) {
+    const p = pendingCollectionsSave;
+    pendingCollectionsSave = null;
+    notePromises.push(saveDiskCollections(p.vaultPath, p.collections).catch(() => {}));
+  }
+
+  // 4. Flush IndexedDB snapshot
+  if (idbSaveTimer) {
+    clearTimeout(idbSaveTimer);
+    idbSaveTimer = null;
+  }
+  if (pendingIdbSnapshot) {
+    const snap = pendingIdbSnapshot;
+    pendingIdbSnapshot = null;
+    notePromises.push(idbPutWorkspace(snap).catch(() => {}));
+  }
+
+  await Promise.all(notePromises);
+}
+
+interface CreateWorkspaceInput {
+  name: string;
+  icon?: string;
+  accentColor?: string;
+  storageKind: WorkspaceStorageKind;
+  folderPath?: string | null;
+  attachmentsDir?: string;
+  seedStarter?: boolean;
+}
+
 interface VaultStore {
+  // Multi-workspace registry
+  workspaces: WorkspaceRecord[];
+  activeWorkspaceId: string;
+  workspacesReady: boolean;
+
+  // Active workspace data
   notes: VaultNote[];
   checkpoints: NoteCheckpoint[];
+  attachments: VaultAttachment[];
   activeNoteId: string;
   activeMode: WorkspaceMode;
   theme: ThemeMode;
@@ -224,6 +447,26 @@ interface VaultStore {
   gdriveAccessToken: string;
   vaultPassphrase: string;
 
+  // Workspace lifecycle actions
+  initWorkspaces: () => Promise<void>;
+  initDesktopVault: () => Promise<void>;
+  createWorkspace: (input: CreateWorkspaceInput) => Promise<{ ok: boolean; message: string; workspaceId?: string }>;
+  openLocalFolderWorkspace: (explicitPath?: string) => Promise<{ ok: boolean; message: string }>;
+  openLocalVault: (explicitPath?: string) => Promise<{ ok: boolean; message: string }>;
+  switchWorkspace: (workspaceId: string) => Promise<{ ok: boolean; message: string }>;
+  updateWorkspaceMeta: (workspaceId: string, patch: Partial<WorkspaceRecord>) => Promise<void>;
+  removeWorkspaceFromList: (workspaceId: string) => Promise<void>;
+  revealActiveWorkspaceInOs: () => Promise<void>;
+
+  // Attachments & File Upload actions
+  uploadAttachmentFile: (file: File) => Promise<VaultAttachment>;
+  uploadAttachmentBytes: (fileName: string, bytes: Uint8Array, mimeType?: string) => Promise<VaultAttachment>;
+  importDesktopAttachments: (acceptKind?: "all" | "image" | "pdf" | "audio") => Promise<VaultAttachment[]>;
+  deleteAttachment: (relPath: string) => Promise<void>;
+  openAttachmentExternal: (relPath: string) => Promise<void>;
+  refreshAttachments: () => Promise<void>;
+
+  // Core UI & Note actions
   setTheme: (theme: ThemeMode) => void;
   setMode: (mode: WorkspaceMode) => void;
   setActiveNote: (id: string, switchToPage?: boolean) => void;
@@ -247,8 +490,13 @@ interface VaultStore {
   addStickyNode: (pos?: { x: number; y: number }) => string;
   addNoteCard: (noteId: string, pos?: { x: number; y: number }) => string;
   addCanvasNode: (node: Omit<CanvasNode, "id">) => string;
-  updateCanvasNodes: (updater: (nodes: CanvasNode[]) => CanvasNode[], recordHistory?: boolean) => void;
+  updateCanvasNodes: (
+    updater: (nodes: CanvasNode[]) => CanvasNode[],
+    recordHistory?: boolean,
+    persistNow?: boolean
+  ) => void;
   updateCanvasEdges: (updater: (edges: CanvasEdge[]) => CanvasEdge[], recordHistory?: boolean) => void;
+  commitCanvasSave: () => void;
   pushCanvasHistory: () => void;
   undoCanvas: () => void;
   redoCanvas: () => void;
@@ -280,8 +528,6 @@ interface VaultStore {
   pullFromGoogleDrive: () => Promise<{ ok: boolean; message: string }>;
   exportEncryptedBackup: (passphrase: string) => Promise<EncryptedEnvelope>;
   importEncryptedBackup: (envelope: EncryptedEnvelope, passphrase: string) => Promise<void>;
-  openLocalVault: (explicitPath?: string) => Promise<{ ok: boolean; message: string }>;
-  initDesktopVault: () => Promise<void>;
   markDirty: () => void;
 }
 
@@ -292,11 +538,84 @@ const DEFAULT_TYPOGRAPHY: TypographySettings = {
   measure: "70ch",
 };
 
+function buildSnapshotFromState(s: VaultStore): WorkspaceSnapshotData {
+  return {
+    workspaceId: s.activeWorkspaceId,
+    notes: s.notes,
+    checkpoints: s.checkpoints,
+    activeNoteId: s.activeNoteId,
+    canvasBoards: s.canvasBoards,
+    activeCanvasBoardId: s.activeCanvasBoardId,
+    savedCollections: s.savedCollections,
+    attachments: s.attachments,
+    updatedAt: Date.now(),
+  };
+}
+
+function persistActiveWorkspaceSnapshot(s: VaultStore): void {
+  const activeWs = s.workspaces.find((w) => w.id === s.activeWorkspaceId);
+  if (activeWs?.storageKind === "browser-local" || !isDesktopRuntime() || !s.diskVaultPath) {
+    scheduleIdbWorkspaceSave(buildSnapshotFromState(s));
+  }
+}
+
+function parseBoardsFromDisk(
+  boardsJson: string | null,
+  legacyCanvasJson: string | null
+): CanvasBoard[] {
+  if (boardsJson) {
+    try {
+      const parsed = JSON.parse(boardsJson) as CanvasBoard[];
+      if (Array.isArray(parsed) && parsed.length > 0) {
+        return parsed;
+      }
+    } catch {
+      // Fallback
+    }
+  }
+  if (legacyCanvasJson) {
+    try {
+      const legacy = JSON.parse(legacyCanvasJson) as { nodes?: CanvasNode[]; edges?: CanvasEdge[] };
+      if (Array.isArray(legacy.nodes) || Array.isArray(legacy.edges)) {
+        return [
+          {
+            id: "board_main",
+            name: "Main Canvas",
+            nodes: legacy.nodes ?? [],
+            edges: legacy.edges ?? [],
+            updatedAt: Date.now(),
+          },
+        ];
+      }
+    } catch {
+      // Fallback
+    }
+  }
+  return [makeDefaultBoard(false)];
+}
+
+function parseCollectionsFromDisk(collectionsJson: string | null): SavedCollection[] {
+  if (collectionsJson) {
+    try {
+      const parsed = JSON.parse(collectionsJson) as SavedCollection[];
+      if (Array.isArray(parsed) && parsed.length > 0) return parsed;
+    } catch {
+      // Fallback
+    }
+  }
+  return makeDefaultCollections();
+}
+
 export const useVaultStore = create<VaultStore>()(
   persist(
     (set, get) => ({
+      workspaces: [DEFAULT_WORKSPACE],
+      activeWorkspaceId: DEFAULT_WORKSPACE.id,
+      workspacesReady: false,
+
       notes: SEED_NOTES,
       checkpoints: [],
+      attachments: [],
       activeNoteId: SEED_NOTES[0].id,
       activeMode: "page",
       theme: "comfort-dark",
@@ -306,23 +625,11 @@ export const useVaultStore = create<VaultStore>()(
       activeTagFilter: null,
       canvasNodes: SEED_CANVAS_NODES,
       canvasEdges: SEED_CANVAS_EDGES,
-      canvasBoards: [
-        {
-          id: "board_arch",
-          name: "Architecture",
-          nodes: SEED_CANVAS_NODES,
-          edges: SEED_CANVAS_EDGES,
-          updatedAt: Date.now(),
-        },
-      ],
+      canvasBoards: [makeDefaultBoard(true)],
       activeCanvasBoardId: "board_arch",
       canvasHistoryPast: [],
       canvasHistoryFuture: [],
-      savedCollections: [
-        { id: "col_all", name: "All Notes", filterStatus: "all", viewMode: "table" },
-        { id: "col_active", name: "In Progress", filterStatus: "in-progress", viewMode: "kanban" },
-        { id: "col_fav", name: "Favorites", onlyFavorites: true, viewMode: "table" },
-      ],
+      savedCollections: makeDefaultCollections(),
       diskVaultPath: null,
       gdriveAccessToken: "",
       vaultPassphrase: "",
@@ -335,6 +642,557 @@ export const useVaultStore = create<VaultStore>()(
         passphraseConfigured: false,
       },
 
+      initWorkspaces: async () => {
+        if (isDesktopRuntime()) {
+          try {
+            const diskRegistry = await listDesktopWorkspaces();
+            const defaultPath = get().diskVaultPath ?? (await getDefaultVaultPath());
+
+            let registry = diskRegistry;
+            if (registry.length === 0) {
+              const initial: WorkspaceRecord = {
+                ...DEFAULT_WORKSPACE,
+                storageKind: "local-folder",
+                path: defaultPath,
+                name: defaultPath.split(/[\\/]/).filter(Boolean).pop() || "Personal Lore",
+              };
+              registry = await upsertDesktopWorkspace(initial);
+            }
+
+            const preferredId = get().activeWorkspaceId;
+            const target =
+              registry.find((w) => w.id === preferredId) ?? registry[0];
+
+            set({ workspaces: registry, activeWorkspaceId: target.id });
+            await get().switchWorkspace(target.id);
+          } catch {
+            // Keep graceful fallback
+          }
+
+          try {
+            const status = await getDesktopGoogleOAuthStatus();
+            if (status.connected) {
+              set((s) => ({ sync: { ...s.sync, googleConnected: true } }));
+            }
+          } catch {
+            // Ignore OAuth probe errors
+          }
+          set({ workspacesReady: true });
+          return;
+        }
+
+        // Web / Browser runtime: load registry + snapshots from IndexedDB (migrating legacy localStorage if present)
+        try {
+          let registry = await idbListWorkspaceRecords();
+          if (registry.length === 0) {
+            // One-time migration from legacy v1 localStorage if present
+            let legacyNotes = SEED_NOTES;
+            let legacyBoards = [makeDefaultBoard(true)];
+            let legacyBoardId = "board_arch";
+            let legacyCollections = makeDefaultCollections();
+            let legacyCheckpoints: NoteCheckpoint[] = [];
+            let legacyActiveNoteId = SEED_NOTES[0].id;
+
+            try {
+              const rawLegacy = localStorage.getItem("loreweft-local-vault-v1");
+              if (rawLegacy) {
+                const parsed = JSON.parse(rawLegacy) as { state?: Partial<VaultStore> };
+                if (parsed.state?.notes && parsed.state.notes.length > 0) {
+                  legacyNotes = parsed.state.notes;
+                  legacyActiveNoteId = parsed.state.activeNoteId ?? legacyNotes[0].id;
+                }
+                if (parsed.state?.canvasBoards && parsed.state.canvasBoards.length > 0) {
+                  legacyBoards = parsed.state.canvasBoards;
+                  legacyBoardId = parsed.state.activeCanvasBoardId ?? legacyBoards[0].id;
+                }
+                if (parsed.state?.savedCollections && parsed.state.savedCollections.length > 0) {
+                  legacyCollections = parsed.state.savedCollections;
+                }
+                if (parsed.state?.checkpoints) {
+                  legacyCheckpoints = parsed.state.checkpoints;
+                }
+              }
+            } catch {
+              // Ignore malformed legacy storage
+            }
+
+            const webDefault: WorkspaceRecord = {
+              ...DEFAULT_WORKSPACE,
+              storageKind: "browser-local",
+              path: null,
+            };
+            await idbPutWorkspaceRecord(webDefault);
+            await idbPutWorkspace({
+              workspaceId: webDefault.id,
+              notes: legacyNotes,
+              checkpoints: legacyCheckpoints,
+              activeNoteId: legacyActiveNoteId,
+              canvasBoards: legacyBoards,
+              activeCanvasBoardId: legacyBoardId,
+              savedCollections: legacyCollections,
+              attachments: [],
+              updatedAt: Date.now(),
+            });
+            registry = [webDefault];
+          }
+
+          const preferredId = get().activeWorkspaceId;
+          const target = registry.find((w) => w.id === preferredId) ?? registry[0];
+          set({ workspaces: registry, activeWorkspaceId: target.id });
+          await get().switchWorkspace(target.id);
+        } catch {
+          // Fallback to in-memory seed
+        }
+        set({ workspacesReady: true });
+      },
+
+      initDesktopVault: async () => {
+        await get().initWorkspaces();
+      },
+
+      createWorkspace: async (input) => {
+        await flushAllPendingWrites();
+        const prevWsId = get().activeWorkspaceId;
+        const cleanName = input.name.trim() || "New Workspace";
+        const wsId = uid("WS_");
+        const ts = Date.now();
+        const attachmentsDir = (input.attachmentsDir || "Assets").trim() || "Assets";
+
+        let targetPath: string | null = null;
+        if (input.storageKind === "local-folder") {
+          if (!isDesktopRuntime()) {
+            return { ok: false, message: "Local folder workspaces require the Loreweft Desktop app." };
+          }
+          targetPath = input.folderPath ?? (await pickVaultFolder(`Choose folder for "${cleanName}"`));
+          if (!targetPath) {
+            return { ok: false, message: "Folder selection cancelled." };
+          }
+        }
+
+        const record: WorkspaceRecord = {
+          id: wsId,
+          name: cleanName,
+          icon: input.icon || "📚",
+          accentColor: input.accentColor || "#4aa38b",
+          storageKind: input.storageKind,
+          path: targetPath,
+          attachmentsDir,
+          pinned: false,
+          createdAt: ts,
+          lastOpenedAt: ts,
+        };
+
+        const starterNotes = input.seedStarter
+          ? SEED_NOTES.map((n) => ({ ...n, id: uid("01LW") }))
+          : [makeWelcomeNote(cleanName)];
+        const starterBoard = makeDefaultBoard(false);
+        const starterCollections = makeDefaultCollections();
+
+        try {
+          if (record.storageKind === "local-folder" && record.path) {
+            const snap = await openDiskVault(record.path, record.attachmentsDir);
+            await saveDiskWorkspaceMeta(record.path, record);
+
+            // Only seed if folder has zero markdown notes! Never copy previous workspace's notes!
+            if (snap.notes.length === 0) {
+              for (const n of starterNotes) {
+                await saveDiskNote(record.path, n);
+              }
+              await saveDiskBoards(record.path, [starterBoard]);
+              await saveDiskCollections(record.path, starterCollections);
+            }
+
+            const updatedReg = await upsertDesktopWorkspace(record);
+            set({ workspaces: updatedReg });
+          } else {
+            await idbPutWorkspaceRecord(record);
+            await idbPutWorkspace({
+              workspaceId: record.id,
+              notes: starterNotes,
+              checkpoints: [],
+              activeNoteId: starterNotes[0].id,
+              canvasBoards: [starterBoard],
+              activeCanvasBoardId: starterBoard.id,
+              savedCollections: starterCollections,
+              attachments: [],
+              updatedAt: ts,
+            });
+            const updatedReg = await idbListWorkspaceRecords();
+            set({ workspaces: updatedReg });
+          }
+
+          revokeWorkspaceObjectUrls(prevWsId);
+          await get().switchWorkspace(record.id);
+          return { ok: true, message: `Created workspace "${cleanName}"`, workspaceId: record.id };
+        } catch (err) {
+          return {
+            ok: false,
+            message: err instanceof Error ? err.message : "Failed to create workspace.",
+          };
+        }
+      },
+
+      openLocalFolderWorkspace: async (explicitPath) => {
+        if (!isDesktopRuntime()) {
+          return { ok: false, message: "Local folder vaults require the Loreweft Desktop app." };
+        }
+        try {
+          const chosen = explicitPath ?? (await pickVaultFolder("Open Existing Markdown Folder / Obsidian Vault"));
+          if (!chosen) return { ok: false, message: "Folder selection cancelled." };
+
+          await flushAllPendingWrites();
+
+          // Reuse existing registry entry if already known
+          const existing = get().workspaces.find(
+            (w) => w.storageKind === "local-folder" && w.path === chosen
+          );
+          if (existing) {
+            return await get().switchWorkspace(existing.id);
+          }
+
+          const snap = await openDiskVault(chosen, "Assets");
+          let record: WorkspaceRecord | null = null;
+          if (snap.manifestJson) {
+            try {
+              const parsed = JSON.parse(snap.manifestJson) as Partial<WorkspaceRecord>;
+              if (parsed.id && parsed.name) {
+                record = {
+                  id: parsed.id,
+                  name: parsed.name,
+                  icon: parsed.icon || "📁",
+                  accentColor: parsed.accentColor || "#4aa38b",
+                  storageKind: "local-folder",
+                  path: chosen,
+                  attachmentsDir: parsed.attachmentsDir || "Assets",
+                  pinned: Boolean(parsed.pinned),
+                  createdAt: parsed.createdAt || Date.now(),
+                  lastOpenedAt: Date.now(),
+                };
+              }
+            } catch {
+              // Ignore malformed manifest
+            }
+          }
+
+          if (!record) {
+            const folderName = chosen.split(/[\\/]/).filter(Boolean).pop() || "Local Vault";
+            record = {
+              id: uid("WS_"),
+              name: folderName,
+              icon: "📁",
+              accentColor: "#5b8def",
+              storageKind: "local-folder",
+              path: chosen,
+              attachmentsDir: "Assets",
+              pinned: false,
+              createdAt: Date.now(),
+              lastOpenedAt: Date.now(),
+            };
+            await saveDiskWorkspaceMeta(chosen, record);
+          }
+
+          const updatedReg = await upsertDesktopWorkspace(record);
+          set({ workspaces: updatedReg });
+          return await get().switchWorkspace(record.id);
+        } catch (err) {
+          return {
+            ok: false,
+            message: err instanceof Error ? err.message : "Failed to open local workspace.",
+          };
+        }
+      },
+
+      openLocalVault: async (explicitPath) => {
+        return get().openLocalFolderWorkspace(explicitPath);
+      },
+
+      switchWorkspace: async (workspaceId) => {
+        const target = get().workspaces.find((w) => w.id === workspaceId);
+        if (!target) {
+          return { ok: false, message: "Workspace not found." };
+        }
+
+        const prevWsId = get().activeWorkspaceId;
+        await flushAllPendingWrites();
+        if (prevWsId !== workspaceId) {
+          revokeWorkspaceObjectUrls(prevWsId);
+        }
+        noteDiskPathMap.clear();
+
+        const updatedRecord: WorkspaceRecord = {
+          ...target,
+          lastOpenedAt: Date.now(),
+        };
+
+        try {
+          if (target.storageKind === "local-folder" && target.path && isDesktopRuntime()) {
+            const snap = await openDiskVault(target.path, target.attachmentsDir || "Assets");
+
+            let loadedNotes: VaultNote[] = snap.notes.map((dto) => {
+              noteDiskPathMap.set(dto.id, dto.relPath);
+              return dtoToVaultNote(dto);
+            });
+
+            // Brand-new empty folder: seed a clean Welcome note (or starter pack for the very first default vault)
+            if (loadedNotes.length === 0) {
+              const seed =
+                target.id === "ws_default"
+                  ? SEED_NOTES
+                  : [makeWelcomeNote(target.name)];
+              for (const n of seed) {
+                const rel = await saveDiskNote(target.path, n);
+                noteDiskPathMap.set(n.id, rel);
+              }
+              loadedNotes = seed;
+            }
+
+            const boards = parseBoardsFromDisk(snap.boardsJson, snap.canvasJson);
+            const activeBoard = boards[0];
+            const collections = parseCollectionsFromDisk(snap.collectionsJson);
+
+            await saveDiskWorkspaceMeta(target.path, updatedRecord).catch(() => {});
+            const updatedReg = await upsertDesktopWorkspace(updatedRecord);
+
+            const firstLive = selectLiveNotes(loadedNotes)[0] ?? loadedNotes[0];
+
+            set((s) => ({
+              workspaces: updatedReg,
+              activeWorkspaceId: updatedRecord.id,
+              diskVaultPath: target.path,
+              notes: loadedNotes,
+              activeNoteId: firstLive?.id ?? "",
+              checkpoints: [],
+              attachments: snap.attachments,
+              canvasBoards: boards,
+              activeCanvasBoardId: activeBoard.id,
+              canvasNodes: activeBoard.nodes,
+              canvasEdges: activeBoard.edges,
+              canvasHistoryPast: [],
+              canvasHistoryFuture: [],
+              savedCollections: collections,
+              activeTagFilter: null,
+              sync: {
+                ...s.sync,
+                pendingDeltas: 0,
+                lastSyncedAt: null,
+                status: s.sync.offline ? "offline" : "local",
+                lastError: undefined,
+              },
+            }));
+
+            return { ok: true, message: `Switched to workspace "${updatedRecord.name}"` };
+          }
+
+          // Browser-local IndexedDB workspace
+          const snap = await idbGetWorkspace(target.id);
+          const attachments = await idbListAttachments(target.id);
+          await idbPutWorkspaceRecord(updatedRecord);
+          const updatedReg = await idbListWorkspaceRecords();
+
+          const loadedNotes =
+            snap && snap.notes.length > 0 ? snap.notes : [makeWelcomeNote(target.name)];
+          const boards =
+            snap && snap.canvasBoards.length > 0
+              ? snap.canvasBoards
+              : [makeDefaultBoard(false)];
+          const activeBoard =
+            boards.find((b) => b.id === snap?.activeCanvasBoardId) ?? boards[0];
+          const collections =
+            snap && snap.savedCollections.length > 0
+              ? snap.savedCollections
+              : makeDefaultCollections();
+          const firstLive =
+            loadedNotes.find((n) => n.id === snap?.activeNoteId && !n.trashedAt) ??
+            selectLiveNotes(loadedNotes)[0] ??
+            loadedNotes[0];
+
+          set((s) => ({
+            workspaces: updatedReg.length > 0 ? updatedReg : s.workspaces,
+            activeWorkspaceId: updatedRecord.id,
+            diskVaultPath: null,
+            notes: loadedNotes,
+            activeNoteId: firstLive?.id ?? "",
+            checkpoints: snap?.checkpoints ?? [],
+            attachments,
+            canvasBoards: boards,
+            activeCanvasBoardId: activeBoard.id,
+            canvasNodes: activeBoard.nodes,
+            canvasEdges: activeBoard.edges,
+            canvasHistoryPast: [],
+            canvasHistoryFuture: [],
+            savedCollections: collections,
+            activeTagFilter: null,
+            sync: {
+              ...s.sync,
+              pendingDeltas: 0,
+              lastSyncedAt: null,
+              status: s.sync.offline ? "offline" : "local",
+              lastError: undefined,
+            },
+          }));
+
+          return { ok: true, message: `Switched to workspace "${updatedRecord.name}"` };
+        } catch (err) {
+          return {
+            ok: false,
+            message: err instanceof Error ? err.message : "Failed to switch workspace.",
+          };
+        }
+      },
+
+      updateWorkspaceMeta: async (workspaceId, patch) => {
+        const current = get().workspaces.find((w) => w.id === workspaceId);
+        if (!current) return;
+        const updated: WorkspaceRecord = { ...current, ...patch };
+
+        if (isDesktopRuntime()) {
+          if (updated.storageKind === "local-folder" && updated.path) {
+            await saveDiskWorkspaceMeta(updated.path, updated).catch(() => {});
+          }
+          const reg = await upsertDesktopWorkspace(updated);
+          set({ workspaces: reg });
+        } else {
+          await idbPutWorkspaceRecord(updated);
+          const reg = await idbListWorkspaceRecords();
+          set({ workspaces: reg });
+        }
+      },
+
+      removeWorkspaceFromList: async (workspaceId) => {
+        const all = get().workspaces;
+        if (all.length <= 1) return;
+        const target = all.find((w) => w.id === workspaceId);
+        if (!target) return;
+
+        let nextList: WorkspaceRecord[];
+        if (isDesktopRuntime()) {
+          nextList = await removeDesktopWorkspace(workspaceId);
+        } else {
+          await idbDeleteWorkspaceRecord(workspaceId);
+          nextList = await idbListWorkspaceRecords();
+        }
+        revokeWorkspaceObjectUrls(workspaceId);
+        set({ workspaces: nextList });
+
+        if (get().activeWorkspaceId === workspaceId && nextList[0]) {
+          await get().switchWorkspace(nextList[0].id);
+        }
+      },
+
+      revealActiveWorkspaceInOs: async () => {
+        const path = get().diskVaultPath;
+        if (!path || !isDesktopRuntime()) return;
+        await revealPathInOs(path).catch(() => {});
+      },
+
+      // ── Attachments & File Uploads ──
+      uploadAttachmentBytes: async (fileName, bytes, mimeType) => {
+        const state = get();
+        const activeWs = state.workspaces.find((w) => w.id === state.activeWorkspaceId);
+        const attachmentsDir = activeWs?.attachmentsDir || "Assets";
+
+        let meta: VaultAttachment;
+        if (isDesktopRuntime() && state.diskVaultPath && activeWs?.storageKind === "local-folder") {
+          meta = await saveDiskAttachmentBytes(state.diskVaultPath, attachmentsDir, fileName, bytes);
+        } else {
+          meta = await idbSaveAttachment(
+            state.activeWorkspaceId,
+            attachmentsDir,
+            fileName,
+            bytes,
+            mimeType
+          );
+          registerCachedBlobUrl(
+            state.activeWorkspaceId,
+            meta.relPath,
+            new Blob([bytes as BlobPart], { type: meta.mimeType })
+          );
+        }
+
+        set((s) => {
+          const exists = s.attachments.some((a) => a.relPath === meta.relPath);
+          const next = exists ? s.attachments : [meta, ...s.attachments];
+          return { attachments: next };
+        });
+        persistActiveWorkspaceSnapshot(get());
+        get().markDirty();
+        return meta;
+      },
+
+      uploadAttachmentFile: async (file) => {
+        const buf = await file.arrayBuffer();
+        return get().uploadAttachmentBytes(file.name, new Uint8Array(buf), file.type);
+      },
+
+      importDesktopAttachments: async (acceptKind = "all") => {
+        const state = get();
+        if (!isDesktopRuntime() || !state.diskVaultPath) return [];
+        const activeWs = state.workspaces.find((w) => w.id === state.activeWorkspaceId);
+        const attachmentsDir = activeWs?.attachmentsDir || "Assets";
+        const paths = await pickFilesForUpload(acceptKind);
+        if (paths.length === 0) return [];
+
+        const imported: VaultAttachment[] = [];
+        for (const src of paths) {
+          const meta = await importDiskAttachmentFile(state.diskVaultPath, attachmentsDir, src);
+          imported.push(meta);
+        }
+
+        set((s) => {
+          const byPath = new Map(s.attachments.map((a) => [a.relPath, a]));
+          for (const item of imported) byPath.set(item.relPath, item);
+          return {
+            attachments: Array.from(byPath.values()).sort((a, b) => b.createdAt - a.createdAt),
+          };
+        });
+        get().markDirty();
+        return imported;
+      },
+
+      deleteAttachment: async (relPath) => {
+        const state = get();
+        const activeWs = state.workspaces.find((w) => w.id === state.activeWorkspaceId);
+        if (isDesktopRuntime() && state.diskVaultPath && activeWs?.storageKind === "local-folder") {
+          await deleteDiskAttachment(state.diskVaultPath, relPath);
+        } else {
+          await idbDeleteAttachment(state.activeWorkspaceId, relPath);
+          revokeAssetUrl(state.activeWorkspaceId, relPath);
+        }
+        set((s) => ({
+          attachments: s.attachments.filter((a) => a.relPath !== relPath),
+        }));
+        persistActiveWorkspaceSnapshot(get());
+        get().markDirty();
+      },
+
+      openAttachmentExternal: async (relPath) => {
+        const state = get();
+        const activeWs = state.workspaces.find((w) => w.id === state.activeWorkspaceId);
+        if (isDesktopRuntime() && state.diskVaultPath && activeWs?.storageKind === "local-folder") {
+          await openDiskAttachmentExternal(state.diskVaultPath, relPath);
+          return;
+        }
+        const blob = await idbGetAttachmentBlob(state.activeWorkspaceId, relPath);
+        if (!blob) return;
+        const url = URL.createObjectURL(blob);
+        window.open(url, "_blank", "noopener,noreferrer");
+        setTimeout(() => URL.revokeObjectURL(url), 60_000);
+      },
+
+      refreshAttachments: async () => {
+        const state = get();
+        const activeWs = state.workspaces.find((w) => w.id === state.activeWorkspaceId);
+        const dir = activeWs?.attachmentsDir || "Assets";
+        if (isDesktopRuntime() && state.diskVaultPath && activeWs?.storageKind === "local-folder") {
+          const list = await listDiskAttachments(state.diskVaultPath, dir);
+          set({ attachments: list });
+        } else {
+          const list = await idbListAttachments(state.activeWorkspaceId);
+          set({ attachments: list });
+        }
+      },
+
+      // ── Core UI & Note Actions ──
       setTheme: (theme) => set({ theme }),
       setMode: (activeMode) => set({ activeMode }),
       setActiveNote: (id, switchToPage = false) =>
@@ -353,15 +1211,16 @@ export const useVaultStore = create<VaultStore>()(
 
       createNote: (folder = "Projects", title = "Untitled Note", switchToNew = true, status = "backlog") => {
         const id = uid("01LW");
+        const ts = Date.now();
         const note: VaultNote = {
           id,
           folder,
           title,
           status,
           tags: ["draft"],
-          body: "## Notes\nStart writing here. Type `/` for commands or `[[` to link a note.",
-          createdAt: Date.now(),
-          updatedAt: Date.now(),
+          body: "## Notes\nStart writing here. Type `/` for commands, `[[` to link a note, or paste/drop files.",
+          createdAt: ts,
+          updatedAt: ts,
         };
         set((s) => ({
           notes: [note, ...s.notes],
@@ -369,6 +1228,7 @@ export const useVaultStore = create<VaultStore>()(
           activeMode: switchToNew ? "page" : s.activeMode,
         }));
         scheduleDiskNoteSave(get().diskVaultPath, note);
+        persistActiveWorkspaceSnapshot(get());
         get().markDirty();
         return id;
       },
@@ -387,37 +1247,70 @@ export const useVaultStore = create<VaultStore>()(
         if (updated) {
           scheduleDiskNoteSave(get().diskVaultPath, updated);
         }
+        persistActiveWorkspaceSnapshot(get());
         get().markDirty();
       },
 
       deleteNote: (id) => {
-        // Soft-delete to Trash so notes are always recoverable!
+        let trashedNote: VaultNote | null = null;
         set((s) => {
           const activeNonTrashed = s.notes.filter((n) => !n.trashedAt && n.id !== id);
           return {
-            notes: s.notes.map((n) => (n.id === id ? { ...n, trashedAt: Date.now() } : n)),
+            notes: s.notes.map((n) => {
+              if (n.id === id) {
+                trashedNote = { ...n, trashedAt: Date.now(), updatedAt: Date.now() };
+                return trashedNote;
+              }
+              return n;
+            }),
             activeNoteId:
               s.activeNoteId === id
                 ? activeNonTrashed[0]?.id ?? s.activeNoteId
                 : s.activeNoteId,
           };
         });
+        if (trashedNote) {
+          scheduleDiskNoteSave(get().diskVaultPath, trashedNote);
+        }
+        persistActiveWorkspaceSnapshot(get());
         get().markDirty();
       },
 
       toggleFavoriteNote: (id) => {
+        let updated: VaultNote | null = null;
         set((s) => ({
-          notes: s.notes.map((n) => (n.id === id ? { ...n, favorite: !n.favorite } : n)),
+          notes: s.notes.map((n) => {
+            if (n.id === id) {
+              updated = { ...n, favorite: !n.favorite, updatedAt: Date.now() };
+              return updated;
+            }
+            return n;
+          }),
         }));
+        if (updated) {
+          scheduleDiskNoteSave(get().diskVaultPath, updated);
+        }
+        persistActiveWorkspaceSnapshot(get());
         get().markDirty();
       },
 
       restoreTrashedNote: (id) => {
+        let restored: VaultNote | null = null;
         set((s) => ({
-          notes: s.notes.map((n) => (n.id === id ? { ...n, trashedAt: null } : n)),
+          notes: s.notes.map((n) => {
+            if (n.id === id) {
+              restored = { ...n, trashedAt: null, updatedAt: Date.now() };
+              return restored;
+            }
+            return n;
+          }),
           activeNoteId: id,
           activeMode: "page",
         }));
+        if (restored) {
+          scheduleDiskNoteSave(get().diskVaultPath, restored);
+        }
+        persistActiveWorkspaceSnapshot(get());
         get().markDirty();
       },
 
@@ -430,13 +1323,19 @@ export const useVaultStore = create<VaultStore>()(
           const removedNodeIds = new Set(
             s.canvasNodes.filter((cn) => cn.type === "note" && cn.noteId === id).map((cn) => cn.id)
           );
+          const nextNodes = s.canvasNodes.filter((cn) => !removedNodeIds.has(cn.id));
+          const nextEdges = s.canvasEdges.filter(
+            (ce) => !removedNodeIds.has(ce.from) && !removedNodeIds.has(ce.to)
+          );
+          const nextBoards = s.canvasBoards.map((b) =>
+            b.id === s.activeCanvasBoardId ? { ...b, nodes: nextNodes, edges: nextEdges } : b
+          );
           return {
             notes: remaining,
             activeNoteId: s.activeNoteId === id ? remaining[0].id : s.activeNoteId,
-            canvasNodes: s.canvasNodes.filter((cn) => !removedNodeIds.has(cn.id)),
-            canvasEdges: s.canvasEdges.filter(
-              (ce) => !removedNodeIds.has(ce.from) && !removedNodeIds.has(ce.to)
-            ),
+            canvasNodes: nextNodes,
+            canvasEdges: nextEdges,
+            canvasBoards: nextBoards,
             checkpoints: s.checkpoints.filter((cp) => cp.noteId !== id),
           };
         });
@@ -444,33 +1343,44 @@ export const useVaultStore = create<VaultStore>()(
           const rel = noteDiskPathMap.get(id) ?? computeNoteRelPath(target.folder, target.title);
           noteDiskPathMap.delete(id);
           deleteDiskNote(vaultPath, rel).catch(() => {});
+          scheduleDiskBoardsSave(vaultPath, get().canvasBoards, get().activeCanvasBoardId);
         }
+        persistActiveWorkspaceSnapshot(get());
         get().markDirty();
       },
 
       addSavedCollection: (col) => {
-        set((s) => ({
-          savedCollections: [...s.savedCollections, { ...col, id: uid("COL") }],
-        }));
+        set((s) => {
+          const next = [...s.savedCollections, { ...col, id: uid("COL") }];
+          scheduleDiskCollectionsSave(s.diskVaultPath, next);
+          return { savedCollections: next };
+        });
+        persistActiveWorkspaceSnapshot(get());
       },
 
       deleteSavedCollection: (id) => {
-        set((s) => ({
-          savedCollections: s.savedCollections.filter((c) => c.id !== id),
-        }));
+        set((s) => {
+          const next = s.savedCollections.filter((c) => c.id !== id);
+          scheduleDiskCollectionsSave(s.diskVaultPath, next);
+          return { savedCollections: next };
+        });
+        persistActiveWorkspaceSnapshot(get());
       },
 
       openDailyNote: () => {
         const today = new Date().toISOString().slice(0, 10);
-        const existing = get().notes.find((n) => n.folder === "Daily" && n.title === today);
+        const existing = get().notes.find(
+          (n) => !n.trashedAt && n.folder === "Daily" && n.title === today
+        );
         if (existing) {
           set({ activeNoteId: existing.id, activeMode: "page" });
           return;
         }
+        const activeWs = get().workspaces.find((w) => w.id === get().activeWorkspaceId);
         const id = get().createNote("Daily", today, true, "in-progress");
         get().updateNote(id, {
           tags: ["daily"],
-          body: `## ${today} — Daily Focus\n- [ ] Capture key thoughts\n- [ ] Review [[Loreweft Architecture]]\n\n## Scratchpad\n`,
+          body: `## ${today} — ${activeWs?.name ?? "Daily"} Focus\n- [ ] Capture key thoughts\n- [ ] Review active tasks\n\n## Scratchpad\n`,
         });
       },
 
@@ -486,6 +1396,7 @@ export const useVaultStore = create<VaultStore>()(
           createdAt: Date.now(),
         };
         set((s) => ({ checkpoints: [cp, ...s.checkpoints].slice(0, 50) }));
+        persistActiveWorkspaceSnapshot(get());
       },
 
       restoreCheckpoint: (checkpointId) => {
@@ -504,40 +1415,61 @@ export const useVaultStore = create<VaultStore>()(
         }));
       },
 
+      commitCanvasSave: () => {
+        const s = get();
+        scheduleDiskBoardsSave(s.diskVaultPath, s.canvasBoards, s.activeCanvasBoardId);
+        persistActiveWorkspaceSnapshot(s);
+        get().markDirty();
+      },
+
       undoCanvas: () => {
         const { canvasHistoryPast, canvasNodes, canvasEdges, activeCanvasBoardId, diskVaultPath } = get();
         if (canvasHistoryPast.length === 0) return;
         const previous = canvasHistoryPast[canvasHistoryPast.length - 1];
-        set((s) => ({
-          canvasNodes: previous.nodes,
-          canvasEdges: previous.edges,
-          canvasBoards: s.canvasBoards.map((b) =>
+        set((s) => {
+          const nextBoards = s.canvasBoards.map((b) =>
             b.id === activeCanvasBoardId
               ? { ...b, nodes: previous.nodes, edges: previous.edges, updatedAt: Date.now() }
               : b
-          ),
-          canvasHistoryPast: s.canvasHistoryPast.slice(0, -1),
-          canvasHistoryFuture: [{ nodes: canvasNodes, edges: canvasEdges }, ...s.canvasHistoryFuture.slice(0, 59)],
-        }));
-        scheduleDiskCanvasSave(diskVaultPath, previous.nodes, previous.edges);
+          );
+          scheduleDiskBoardsSave(diskVaultPath, nextBoards, activeCanvasBoardId);
+          return {
+            canvasNodes: previous.nodes,
+            canvasEdges: previous.edges,
+            canvasBoards: nextBoards,
+            canvasHistoryPast: s.canvasHistoryPast.slice(0, -1),
+            canvasHistoryFuture: [
+              { nodes: canvasNodes, edges: canvasEdges },
+              ...s.canvasHistoryFuture.slice(0, 59),
+            ],
+          };
+        });
+        persistActiveWorkspaceSnapshot(get());
       },
 
       redoCanvas: () => {
         const { canvasHistoryFuture, canvasNodes, canvasEdges, activeCanvasBoardId, diskVaultPath } = get();
         if (canvasHistoryFuture.length === 0) return;
         const next = canvasHistoryFuture[0];
-        set((s) => ({
-          canvasNodes: next.nodes,
-          canvasEdges: next.edges,
-          canvasBoards: s.canvasBoards.map((b) =>
+        set((s) => {
+          const nextBoards = s.canvasBoards.map((b) =>
             b.id === activeCanvasBoardId
               ? { ...b, nodes: next.nodes, edges: next.edges, updatedAt: Date.now() }
               : b
-          ),
-          canvasHistoryPast: [...s.canvasHistoryPast.slice(-59), { nodes: canvasNodes, edges: canvasEdges }],
-          canvasHistoryFuture: s.canvasHistoryFuture.slice(1),
-        }));
-        scheduleDiskCanvasSave(diskVaultPath, next.nodes, next.edges);
+          );
+          scheduleDiskBoardsSave(diskVaultPath, nextBoards, activeCanvasBoardId);
+          return {
+            canvasNodes: next.nodes,
+            canvasEdges: next.edges,
+            canvasBoards: nextBoards,
+            canvasHistoryPast: [
+              ...s.canvasHistoryPast.slice(-59),
+              { nodes: canvasNodes, edges: canvasEdges },
+            ],
+            canvasHistoryFuture: s.canvasHistoryFuture.slice(1),
+          };
+        });
+        persistActiveWorkspaceSnapshot(get());
       },
 
       moveCanvasNode: (id, x, y) => {
@@ -563,45 +1495,55 @@ export const useVaultStore = create<VaultStore>()(
         };
         set((s) => {
           const nextNodes = [...s.canvasNodes, created];
-          scheduleDiskCanvasSave(s.diskVaultPath, nextNodes, s.canvasEdges);
+          const nextBoards = s.canvasBoards.map((b) =>
+            b.id === s.activeCanvasBoardId ? { ...b, nodes: nextNodes, updatedAt: Date.now() } : b
+          );
+          scheduleDiskBoardsSave(s.diskVaultPath, nextBoards, s.activeCanvasBoardId);
           return {
             canvasNodes: nextNodes,
-            canvasBoards: s.canvasBoards.map((b) =>
-              b.id === s.activeCanvasBoardId ? { ...b, nodes: nextNodes, updatedAt: Date.now() } : b
-            ),
+            canvasBoards: nextBoards,
           };
         });
+        persistActiveWorkspaceSnapshot(get());
         get().markDirty();
         return id;
       },
 
-      updateCanvasNodes: (updater, recordHistory = false) => {
+      updateCanvasNodes: (updater, recordHistory = false, persistNow = true) => {
         if (recordHistory) get().pushCanvasHistory();
         set((s) => {
           const nextNodes = updater(s.canvasNodes);
-          scheduleDiskCanvasSave(s.diskVaultPath, nextNodes, s.canvasEdges);
+          const nextBoards = s.canvasBoards.map((b) =>
+            b.id === s.activeCanvasBoardId ? { ...b, nodes: nextNodes, updatedAt: Date.now() } : b
+          );
+          if (persistNow) {
+            scheduleDiskBoardsSave(s.diskVaultPath, nextBoards, s.activeCanvasBoardId);
+          }
           return {
             canvasNodes: nextNodes,
-            canvasBoards: s.canvasBoards.map((b) =>
-              b.id === s.activeCanvasBoardId ? { ...b, nodes: nextNodes, updatedAt: Date.now() } : b
-            ),
+            canvasBoards: nextBoards,
           };
         });
-        get().markDirty();
+        if (persistNow) {
+          persistActiveWorkspaceSnapshot(get());
+          get().markDirty();
+        }
       },
 
       updateCanvasEdges: (updater, recordHistory = false) => {
         if (recordHistory) get().pushCanvasHistory();
         set((s) => {
           const nextEdges = updater(s.canvasEdges);
-          scheduleDiskCanvasSave(s.diskVaultPath, s.canvasNodes, nextEdges);
+          const nextBoards = s.canvasBoards.map((b) =>
+            b.id === s.activeCanvasBoardId ? { ...b, edges: nextEdges, updatedAt: Date.now() } : b
+          );
+          scheduleDiskBoardsSave(s.diskVaultPath, nextBoards, s.activeCanvasBoardId);
           return {
             canvasEdges: nextEdges,
-            canvasBoards: s.canvasBoards.map((b) =>
-              b.id === s.activeCanvasBoardId ? { ...b, edges: nextEdges, updatedAt: Date.now() } : b
-            ),
+            canvasBoards: nextBoards,
           };
         });
+        persistActiveWorkspaceSnapshot(get());
         get().markDirty();
       },
 
@@ -653,17 +1595,19 @@ export const useVaultStore = create<VaultStore>()(
           const nextEdges = s.canvasEdges.filter(
             (e) => !edgeSet.has(e.id) && !removedIds.has(e.from) && !removedIds.has(e.to)
           );
-          scheduleDiskCanvasSave(s.diskVaultPath, nextNodes, nextEdges);
+          const nextBoards = s.canvasBoards.map((b) =>
+            b.id === s.activeCanvasBoardId
+              ? { ...b, nodes: nextNodes, edges: nextEdges, updatedAt: Date.now() }
+              : b
+          );
+          scheduleDiskBoardsSave(s.diskVaultPath, nextBoards, s.activeCanvasBoardId);
           return {
             canvasNodes: nextNodes,
             canvasEdges: nextEdges,
-            canvasBoards: s.canvasBoards.map((b) =>
-              b.id === s.activeCanvasBoardId
-                ? { ...b, nodes: nextNodes, edges: nextEdges, updatedAt: Date.now() }
-                : b
-            ),
+            canvasBoards: nextBoards,
           };
         });
+        persistActiveWorkspaceSnapshot(get());
         get().markDirty();
       },
 
@@ -689,17 +1633,19 @@ export const useVaultStore = create<VaultStore>()(
         set((s) => {
           const nextNodes = [...s.canvasNodes, ...copies];
           const nextEdges = [...s.canvasEdges, ...edgeCopies];
-          scheduleDiskCanvasSave(s.diskVaultPath, nextNodes, nextEdges);
+          const nextBoards = s.canvasBoards.map((b) =>
+            b.id === s.activeCanvasBoardId
+              ? { ...b, nodes: nextNodes, edges: nextEdges, updatedAt: Date.now() }
+              : b
+          );
+          scheduleDiskBoardsSave(s.diskVaultPath, nextBoards, s.activeCanvasBoardId);
           return {
             canvasNodes: nextNodes,
             canvasEdges: nextEdges,
-            canvasBoards: s.canvasBoards.map((b) =>
-              b.id === s.activeCanvasBoardId
-                ? { ...b, nodes: nextNodes, edges: nextEdges, updatedAt: Date.now() }
-                : b
-            ),
+            canvasBoards: nextBoards,
           };
         });
+        persistActiveWorkspaceSnapshot(get());
         get().markDirty();
         return copies.map((c) => c.id);
       },
@@ -737,14 +1683,16 @@ export const useVaultStore = create<VaultStore>()(
         };
         set((s) => {
           const nextEdges = [...s.canvasEdges, edge];
-          scheduleDiskCanvasSave(s.diskVaultPath, s.canvasNodes, nextEdges);
+          const nextBoards = s.canvasBoards.map((b) =>
+            b.id === s.activeCanvasBoardId ? { ...b, edges: nextEdges, updatedAt: Date.now() } : b
+          );
+          scheduleDiskBoardsSave(s.diskVaultPath, nextBoards, s.activeCanvasBoardId);
           return {
             canvasEdges: nextEdges,
-            canvasBoards: s.canvasBoards.map((b) =>
-              b.id === s.activeCanvasBoardId ? { ...b, edges: nextEdges, updatedAt: Date.now() } : b
-            ),
+            canvasBoards: nextBoards,
           };
         });
+        persistActiveWorkspaceSnapshot(get());
         get().markDirty();
         return id;
       },
@@ -758,14 +1706,19 @@ export const useVaultStore = create<VaultStore>()(
           edges: [],
           updatedAt: Date.now(),
         };
-        set((s) => ({
-          canvasBoards: [...s.canvasBoards, board],
-          activeCanvasBoardId: id,
-          canvasNodes: [],
-          canvasEdges: [],
-          canvasHistoryPast: [],
-          canvasHistoryFuture: [],
-        }));
+        set((s) => {
+          const nextBoards = [...s.canvasBoards, board];
+          scheduleDiskBoardsSave(s.diskVaultPath, nextBoards, id);
+          return {
+            canvasBoards: nextBoards,
+            activeCanvasBoardId: id,
+            canvasNodes: [],
+            canvasEdges: [],
+            canvasHistoryPast: [],
+            canvasHistoryFuture: [],
+          };
+        });
+        persistActiveWorkspaceSnapshot(get());
         return id;
       },
 
@@ -782,11 +1735,14 @@ export const useVaultStore = create<VaultStore>()(
       },
 
       renameCanvasBoard: (boardId, name) => {
-        set((s) => ({
-          canvasBoards: s.canvasBoards.map((b) =>
+        set((s) => {
+          const nextBoards = s.canvasBoards.map((b) =>
             b.id === boardId ? { ...b, name: name.trim() || b.name, updatedAt: Date.now() } : b
-          ),
-        }));
+          );
+          scheduleDiskBoardsSave(s.diskVaultPath, nextBoards, s.activeCanvasBoardId);
+          return { canvasBoards: nextBoards };
+        });
+        persistActiveWorkspaceSnapshot(get());
       },
 
       deleteCanvasBoard: (boardId) => {
@@ -794,14 +1750,18 @@ export const useVaultStore = create<VaultStore>()(
         if (boards.length <= 1) return;
         const remaining = boards.filter((b) => b.id !== boardId);
         const nextActive = remaining[0];
-        set({
-          canvasBoards: remaining,
-          activeCanvasBoardId: nextActive.id,
-          canvasNodes: nextActive.nodes,
-          canvasEdges: nextActive.edges,
-          canvasHistoryPast: [],
-          canvasHistoryFuture: [],
+        set((s) => {
+          scheduleDiskBoardsSave(s.diskVaultPath, remaining, nextActive.id);
+          return {
+            canvasBoards: remaining,
+            activeCanvasBoardId: nextActive.id,
+            canvasNodes: nextActive.nodes,
+            canvasEdges: nextActive.edges,
+            canvasHistoryPast: [],
+            canvasHistoryFuture: [],
+          };
         });
+        persistActiveWorkspaceSnapshot(get());
       },
 
       setOffline: (offline) => {
@@ -836,7 +1796,21 @@ export const useVaultStore = create<VaultStore>()(
       },
 
       pushToGoogleDrive: async () => {
-        const { gdriveAccessToken, vaultPassphrase, notes, canvasNodes, canvasEdges, sync } = get();
+        const {
+          activeWorkspaceId,
+          workspaces,
+          gdriveAccessToken,
+          vaultPassphrase,
+          notes,
+          canvasBoards,
+          activeCanvasBoardId,
+          canvasNodes,
+          canvasEdges,
+          savedCollections,
+          attachments,
+          diskVaultPath,
+          sync,
+        } = get();
         if (sync.offline) return { ok: false, message: "Cannot push while in Offline mode." };
         if (vaultPassphrase.length < 6) {
           return { ok: false, message: "Enter your vault E2EE passphrase (at least 6 characters)." };
@@ -857,9 +1831,43 @@ export const useVaultStore = create<VaultStore>()(
                 : "Provide a Google Drive OAuth token and passphrase.",
             };
           }
-          const payload: SyncPayload = { notes, canvasNodes, canvasEdges, exportedAt: Date.now() };
+
+          // 1. Push content-addressed encrypted binary blobs (deduplicated)
+          const activeWs = workspaces.find((w) => w.id === activeWorkspaceId);
+          let uploadedBlobs = 0;
+          for (const att of attachments) {
+            try {
+              let bytes: Uint8Array | null = null;
+              if (isDesktopRuntime() && diskVaultPath && activeWs?.storageKind === "local-folder") {
+                bytes = await readDiskAttachmentBytes(diskVaultPath, att.relPath);
+              } else {
+                const blob = await idbGetAttachmentBlob(activeWorkspaceId, att.relPath);
+                if (blob) bytes = new Uint8Array(await blob.arrayBuffer());
+              }
+              if (bytes) {
+                const res = await pushEncryptedBlobToDrive(token, att.hash, bytes, vaultPassphrase);
+                if (!res.skipped) uploadedBlobs++;
+              }
+            } catch {
+              // Continue pushing remaining blobs & workspace metadata
+            }
+          }
+
+          // 2. Push workspace-namespaced encrypted snapshot
+          const payload: SyncPayload = {
+            workspaceId: activeWorkspaceId,
+            notes,
+            canvasBoards,
+            activeCanvasBoardId,
+            canvasNodes,
+            canvasEdges,
+            savedCollections,
+            attachments,
+            exportedAt: Date.now(),
+          };
           const envelope = await encryptVaultPayload(payload, vaultPassphrase);
-          await pushEncryptedVaultToDrive(token, envelope);
+          await pushEncryptedVaultToDrive(token, envelope, activeWorkspaceId);
+
           set((s) => ({
             sync: {
               ...s.sync,
@@ -870,7 +1878,11 @@ export const useVaultStore = create<VaultStore>()(
               passphraseConfigured: true,
             },
           }));
-          return { ok: true, message: "Encrypted vault pushed to Google Drive appDataFolder." };
+          const blobNote = uploadedBlobs > 0 ? ` + ${uploadedBlobs} new encrypted media blob(s)` : "";
+          return {
+            ok: true,
+            message: `Encrypted workspace "${activeWs?.name ?? activeWorkspaceId}" pushed${blobNote}.`,
+          };
         } catch (err) {
           const msg = err instanceof Error ? err.message : "Google Drive push failed";
           set((s) => ({ sync: { ...s.sync, status: "error", lastError: msg } }));
@@ -879,7 +1891,16 @@ export const useVaultStore = create<VaultStore>()(
       },
 
       pullFromGoogleDrive: async () => {
-        const { gdriveAccessToken, vaultPassphrase, sync, diskVaultPath } = get();
+        const {
+          activeWorkspaceId,
+          workspaces,
+          gdriveAccessToken,
+          vaultPassphrase,
+          notes: localNotes,
+          attachments: localAttachments,
+          sync,
+          diskVaultPath,
+        } = get();
         if (sync.offline) return { ok: false, message: "Cannot pull while in Offline mode." };
         if (vaultPassphrase.length < 6) {
           return { ok: false, message: "Enter your vault E2EE passphrase (at least 6 characters)." };
@@ -900,22 +1921,84 @@ export const useVaultStore = create<VaultStore>()(
                 : "Provide a Google Drive OAuth token and your vault passphrase.",
             };
           }
-          const payload = await pullEncryptedVaultFromDrive<SyncPayload>(token, vaultPassphrase);
+
+          const payload = await pullEncryptedVaultFromDrive<SyncPayload>(
+            token,
+            vaultPassphrase,
+            activeWorkspaceId
+          );
           if (!payload || !Array.isArray(payload.notes) || payload.notes.length === 0) {
             set((s) => ({ sync: { ...s.sync, status: "synced", googleConnected: true } }));
-            return { ok: false, message: "No encrypted Loreweft snapshot found in Google Drive yet." };
+            return { ok: false, message: "No encrypted snapshot found for this workspace in Google Drive yet." };
           }
-          if (diskVaultPath && isDesktopRuntime()) {
-            for (const note of payload.notes) {
-              const rel = await saveDiskNote(diskVaultPath, note);
-              noteDiskPathMap.set(note.id, rel);
+
+          // Safe 3-way merge so offline edits are preserved
+          const { merged, conflictCount } = mergeNotesSafely(
+            localNotes,
+            payload.notes,
+            sync.lastSyncedAt
+          );
+
+          const activeWs = workspaces.find((w) => w.id === activeWorkspaceId);
+          const attachmentsDir = activeWs?.attachmentsDir || "Assets";
+
+          // Pull any missing encrypted media blobs
+          const existingHashes = new Set(localAttachments.map((a) => a.hash));
+          const mergedAttachments = [...localAttachments];
+          let pulledBlobs = 0;
+
+          for (const remoteAtt of payload.attachments ?? []) {
+            if (existingHashes.has(remoteAtt.hash)) continue;
+            try {
+              const bytes = await pullEncryptedBlobFromDrive(token, remoteAtt.hash, vaultPassphrase);
+              if (!bytes) continue;
+              if (isDesktopRuntime() && diskVaultPath && activeWs?.storageKind === "local-folder") {
+                const saved = await saveDiskAttachmentBytes(
+                  diskVaultPath,
+                  attachmentsDir,
+                  remoteAtt.fileName,
+                  bytes
+                );
+                mergedAttachments.unshift(saved);
+              } else {
+                await idbSaveAttachmentAtExactPath(activeWorkspaceId, remoteAtt, bytes);
+                mergedAttachments.unshift(remoteAtt);
+              }
+              existingHashes.add(remoteAtt.hash);
+              pulledBlobs++;
+            } catch {
+              // Skip individual blob failure gracefully
             }
           }
+
+          const nextBoards =
+            payload.canvasBoards && payload.canvasBoards.length > 0
+              ? payload.canvasBoards
+              : get().canvasBoards;
+          const nextBoardId = payload.activeCanvasBoardId ?? nextBoards[0]?.id ?? get().activeCanvasBoardId;
+          const activeBoard = nextBoards.find((b) => b.id === nextBoardId) ?? nextBoards[0];
+
+          if (diskVaultPath && isDesktopRuntime()) {
+            for (const note of merged) {
+              const prevRel = noteDiskPathMap.get(note.id);
+              const rel = await saveDiskNote(diskVaultPath, note, prevRel);
+              noteDiskPathMap.set(note.id, rel);
+            }
+            await saveDiskBoards(diskVaultPath, nextBoards).catch(() => {});
+            if (payload.savedCollections) {
+              await saveDiskCollections(diskVaultPath, payload.savedCollections).catch(() => {});
+            }
+          }
+
           set((s) => ({
-            notes: payload.notes,
-            canvasNodes: payload.canvasNodes ?? s.canvasNodes,
-            canvasEdges: payload.canvasEdges ?? s.canvasEdges,
-            activeNoteId: payload.notes[0].id,
+            notes: merged,
+            attachments: mergedAttachments,
+            canvasBoards: nextBoards,
+            activeCanvasBoardId: activeBoard?.id ?? s.activeCanvasBoardId,
+            canvasNodes: activeBoard?.nodes ?? payload.canvasNodes ?? s.canvasNodes,
+            canvasEdges: activeBoard?.edges ?? payload.canvasEdges ?? s.canvasEdges,
+            savedCollections: payload.savedCollections ?? s.savedCollections,
+            activeNoteId: selectLiveNotes(merged)[0]?.id ?? merged[0].id,
             sync: {
               ...s.sync,
               status: "synced",
@@ -924,7 +2007,18 @@ export const useVaultStore = create<VaultStore>()(
               googleConnected: true,
             },
           }));
-          return { ok: true, message: `Pulled & decrypted ${payload.notes.length} notes from Google Drive.` };
+          persistActiveWorkspaceSnapshot(get());
+
+          const extras = [
+            pulledBlobs > 0 ? `${pulledBlobs} media file(s)` : "",
+            conflictCount > 0 ? `${conflictCount} conflict copy(ies) preserved` : "",
+          ]
+            .filter(Boolean)
+            .join(", ");
+          return {
+            ok: true,
+            message: `Merged ${merged.length} notes from Google Drive${extras ? ` (${extras})` : ""}.`,
+          };
         } catch (err) {
           const msg = err instanceof Error ? err.message : "Decryption or Drive pull failed";
           set((s) => ({ sync: { ...s.sync, status: "error", lastError: msg } }));
@@ -933,8 +2027,27 @@ export const useVaultStore = create<VaultStore>()(
       },
 
       exportEncryptedBackup: async (passphrase) => {
-        const { notes, canvasNodes, canvasEdges } = get();
-        const payload: SyncPayload = { notes, canvasNodes, canvasEdges, exportedAt: Date.now() };
+        const {
+          activeWorkspaceId,
+          notes,
+          canvasBoards,
+          activeCanvasBoardId,
+          canvasNodes,
+          canvasEdges,
+          savedCollections,
+          attachments,
+        } = get();
+        const payload: SyncPayload = {
+          workspaceId: activeWorkspaceId,
+          notes,
+          canvasBoards,
+          activeCanvasBoardId,
+          canvasNodes,
+          canvasEdges,
+          savedCollections,
+          attachments,
+          exportedAt: Date.now(),
+        };
         return encryptVaultPayload(payload, passphrase);
       },
 
@@ -943,73 +2056,23 @@ export const useVaultStore = create<VaultStore>()(
         if (!payload || !Array.isArray(payload.notes) || payload.notes.length === 0) {
           throw new Error("Decrypted backup contains no valid notes.");
         }
+        const nextBoards =
+          payload.canvasBoards && payload.canvasBoards.length > 0
+            ? payload.canvasBoards
+            : get().canvasBoards;
+        const activeBoard =
+          nextBoards.find((b) => b.id === payload.activeCanvasBoardId) ?? nextBoards[0];
+
         set((s) => ({
           notes: payload.notes,
-          canvasNodes: payload.canvasNodes ?? s.canvasNodes,
-          canvasEdges: payload.canvasEdges ?? s.canvasEdges,
+          canvasBoards: nextBoards,
+          activeCanvasBoardId: activeBoard?.id ?? s.activeCanvasBoardId,
+          canvasNodes: activeBoard?.nodes ?? payload.canvasNodes ?? s.canvasNodes,
+          canvasEdges: activeBoard?.edges ?? payload.canvasEdges ?? s.canvasEdges,
+          savedCollections: payload.savedCollections ?? s.savedCollections,
           activeNoteId: payload.notes[0].id,
         }));
-      },
-
-      openLocalVault: async (explicitPath) => {
-        if (!isDesktopRuntime()) {
-          return { ok: false, message: "Local folder vaults require the Loreweft Desktop app." };
-        }
-        try {
-          const chosen = explicitPath ?? (await pickVaultFolder());
-          if (!chosen) return { ok: false, message: "Vault selection cancelled." };
-
-          const snap = await openDiskVault(chosen);
-          noteDiskPathMap.clear();
-
-          if (snap.notes.length > 0) {
-            const loaded = snap.notes.map((dto) => {
-              noteDiskPathMap.set(dto.id, dto.relPath);
-              return dtoToVaultNote(dto);
-            });
-            set((s) => ({
-              diskVaultPath: snap.vaultPath,
-              notes: loaded,
-              activeNoteId: loaded[0].id,
-              sync: { ...s.sync, pendingDeltas: 0 },
-            }));
-          } else {
-            // Seed starter notes as real .md files into a brand-new empty vault folder
-            const currentNotes = get().notes;
-            for (const note of currentNotes) {
-              const rel = await saveDiskNote(snap.vaultPath, note);
-              noteDiskPathMap.set(note.id, rel);
-            }
-            set({ diskVaultPath: snap.vaultPath });
-          }
-
-          return { ok: true, message: `Opened local vault: ${snap.vaultPath}` };
-        } catch (err) {
-          return {
-            ok: false,
-            message: err instanceof Error ? err.message : "Failed to open local vault.",
-          };
-        }
-      },
-
-      initDesktopVault: async () => {
-        if (!isDesktopRuntime()) return;
-        try {
-          const target = get().diskVaultPath ?? (await getDefaultVaultPath());
-          await get().openLocalVault(target);
-        } catch {
-          // Fallback silently to in-memory/localStorage vault
-        }
-        try {
-          const status = await getDesktopGoogleOAuthStatus();
-          if (status.connected) {
-            set((s) => ({
-              sync: { ...s.sync, googleConnected: true },
-            }));
-          }
-        } catch {
-          // Ignore OAuth status probe errors
-        }
+        persistActiveWorkspaceSnapshot(get());
       },
 
       markDirty: () => {
@@ -1023,18 +2086,12 @@ export const useVaultStore = create<VaultStore>()(
       },
     }),
     {
-      name: "loreweft-local-vault-v1",
+      name: "loreweft-prefs-v2",
       partialize: (s) => ({
-        notes: s.notes,
-        checkpoints: s.checkpoints,
-        activeNoteId: s.activeNoteId,
+        // Keep ONLY tiny global preferences in localStorage (all workspace data lives on disk or IndexedDB)
+        activeWorkspaceId: s.activeWorkspaceId,
         theme: s.theme,
         typography: s.typography,
-        canvasNodes: s.canvasNodes,
-        canvasEdges: s.canvasEdges,
-        canvasBoards: s.canvasBoards,
-        activeCanvasBoardId: s.activeCanvasBoardId,
-        savedCollections: s.savedCollections,
         diskVaultPath: s.diskVaultPath,
       }),
     }

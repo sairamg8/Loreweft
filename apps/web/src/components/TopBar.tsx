@@ -7,6 +7,7 @@ import {
   Palette,
   PanelLeft,
   PanelRight,
+  Paperclip,
   Search,
   Type,
 } from "lucide-react";
@@ -22,10 +23,13 @@ const MODES: Array<{ id: WorkspaceMode; label: string; icon: typeof FileText }> 
   { id: "canvas", label: "Canvas", icon: LayoutGrid },
   { id: "collections", label: "Collections", icon: GitFork },
   { id: "graph", label: "Graph", icon: Network },
+  { id: "attachments", label: "Files", icon: Paperclip },
 ];
 
 export function TopBar({ onOpenPalette }: TopBarProps) {
   const {
+    workspaces,
+    activeWorkspaceId,
     notes,
     activeNoteId,
     activeMode,
@@ -39,7 +43,8 @@ export function TopBar({ onOpenPalette }: TopBarProps) {
     toggleInspector,
   } = useVaultStore();
 
-  const activeNote = notes.find((n) => n.id === activeNoteId) ?? notes[0];
+  const activeWs = workspaces.find((w) => w.id === activeWorkspaceId) ?? workspaces[0];
+  const activeNote = notes.find((n) => n.id === activeNoteId && !n.trashedAt) ?? notes.find((n) => !n.trashedAt) ?? notes[0];
   const [openMenu, setOpenMenu] = useState<"theme" | "typo" | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
 
@@ -60,7 +65,10 @@ export function TopBar({ onOpenPalette }: TopBarProps) {
         <button className="icon-btn" onClick={toggleSidebar} title="Toggle Vault Sidebar">
           <PanelLeft size={16} />
         </button>
-        <span style={{ fontWeight: 650, letterSpacing: "-0.02em" }}>Loreweft</span>
+        <span style={{ fontWeight: 650, letterSpacing: "-0.02em", display: "inline-flex", alignItems: "center", gap: 5 }}>
+          <span>{activeWs?.icon ?? "🧭"}</span>
+          <span>{activeWs?.name ?? "Loreweft"}</span>
+        </span>
         <span style={{ color: "var(--text-muted)" }}>/</span>
         <span style={{ color: "var(--text-secondary)" }}>{activeNote?.folder}</span>
         <span style={{ color: "var(--text-muted)" }}>/</span>

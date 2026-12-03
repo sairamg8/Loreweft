@@ -1,5 +1,6 @@
 import { useEffect, useState } from "react";
-import { FileText, GitFork, LayoutGrid, Network } from "lucide-react";
+import { FileText, GitFork, LayoutGrid, Network, Paperclip } from "lucide-react";
+import { AttachmentsView } from "./components/AttachmentsView";
 import { CollectionsView } from "./components/CollectionsView";
 import { CommandPalette } from "./components/CommandPalette";
 import { GraphView } from "./components/GraphView";
@@ -17,6 +18,7 @@ const MOBILE_TABS: Array<{ id: WorkspaceMode; label: string; icon: typeof FileTe
   { id: "canvas", label: "Canvas", icon: LayoutGrid },
   { id: "collections", label: "Board", icon: GitFork },
   { id: "graph", label: "Graph", icon: Network },
+  { id: "attachments", label: "Files", icon: Paperclip },
 ];
 
 export function App() {
@@ -30,16 +32,16 @@ export function App() {
     setSidebarOpen,
     setInspectorOpen,
     openDailyNote,
-    initDesktopVault,
+    initWorkspaces,
   } = useVaultStore();
 
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [syncModalOpen, setSyncModalOpen] = useState(false);
 
-  // Auto-open local Markdown vault when running inside Tauri v2 Desktop
+  // Auto-initialize multi-workspace registry (Desktop local vaults OR Web IndexedDB)
   useEffect(() => {
-    void initDesktopVault();
-  }, [initDesktopVault]);
+    void initWorkspaces();
+  }, [initWorkspaces]);
 
   // Sync active theme (light | warm-light | dark | comfort-dark) to root HTML
   useEffect(() => {
@@ -97,6 +99,7 @@ export function App() {
           {activeMode === "canvas" && <InfiniteCanvas />}
           {activeMode === "collections" && <CollectionsView />}
           {activeMode === "graph" && <GraphView />}
+          {activeMode === "attachments" && <AttachmentsView />}
         </main>
 
         {inspectorOpen && (
