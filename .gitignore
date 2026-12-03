@@ -2,6 +2,7 @@
 node_modules/
 dist/
 target/
+releases/
 .pnpm-store/
 
 # Local vault runtime state

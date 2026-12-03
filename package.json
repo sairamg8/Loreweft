@@ -8,6 +8,7 @@
     "typecheck": "pnpm --filter @loreweft/web typecheck",
     "test:rust": "cargo test --workspace",
     "desktop:dev": "pnpm --filter @loreweft/web tauri dev",
-    "desktop:build": "pnpm --filter @loreweft/web tauri build"
+    "desktop:build": "pnpm --filter @loreweft/web tauri build",
+    "release": "node scripts/release.mjs"
   }
 }
