@@ -32,6 +32,7 @@ export interface VaultSnapshotDto {
   vaultPath: string;
   manifestJson: string | null;
   notes: DiskNoteDto[];
+  folders: string[];
   boardsJson: string | null;
   canvasJson: string | null;
   collectionsJson: string | null;
@@ -153,6 +154,26 @@ export async function saveDiskNote(
 
 export async function deleteDiskNote(vaultPath: string, relPath: string): Promise<void> {
   await invoke("vault_delete_note", { vaultPath, relPath });
+}
+
+export async function createDiskFolder(vaultPath: string, relPath: string): Promise<void> {
+  await invoke("vault_create_folder", { vaultPath, relPath });
+}
+
+export async function renameDiskFolder(
+  vaultPath: string,
+  fromRel: string,
+  toRel: string
+): Promise<void> {
+  await invoke("vault_rename_folder", { vaultPath, fromRel, toRel });
+}
+
+export async function deleteDiskFolder(
+  vaultPath: string,
+  relPath: string,
+  recursive = false
+): Promise<void> {
+  await invoke("vault_delete_folder", { vaultPath, relPath, recursive });
 }
 
 export async function saveDiskWorkspaceMeta(

@@ -1,4 +1,5 @@
 import { useEffect, useRef, useState } from "react";
+import { addDaysToDateStr, formatLocalDate } from "../../lib/dailyTasks";
 import type { Editor } from "@tiptap/react";
 import {
   Calendar,
@@ -231,6 +232,30 @@ export const SLASH_COMMANDS: SlashCommandItem[] = [
     keywords: ["now", "time", "timestamp"],
     icon: Calendar,
     run: (e) => e.chain().focus().insertContent(new Date().toLocaleString()).run(),
+  },
+  {
+    id: "schedule-tomorrow",
+    label: "Schedule for Tomorrow",
+    desc: "Stamp 📅 tomorrow's pickup date onto a task",
+    group: "Structured",
+    keywords: ["schedule", "tomorrow", "due", "remind", "pickup", "date"],
+    icon: Calendar,
+    run: (e) => {
+      const tomorrow = addDaysToDateStr(formatLocalDate(), 1);
+      e.chain().focus().insertContent(` 📅${tomorrow} `).run();
+    },
+  },
+  {
+    id: "schedule-3d",
+    label: "Schedule in 3 Days",
+    desc: "Stamp 📅 +3d pickup date onto a task",
+    group: "Structured",
+    keywords: ["schedule", "3d", "later", "due", "pickup"],
+    icon: Calendar,
+    run: (e) => {
+      const target = addDaysToDateStr(formatLocalDate(), 3);
+      e.chain().focus().insertContent(` 📅${target} `).run();
+    },
   },
   {
     id: "wikilink",

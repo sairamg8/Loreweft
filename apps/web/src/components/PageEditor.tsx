@@ -34,6 +34,7 @@ import { BubbleToolbar } from "./editor/BubbleToolbar";
 import { Callout, type CalloutKind } from "./editor/CalloutExtension";
 import { MediaAttachment } from "./editor/MediaAttachmentExtension";
 import { SlashMenu, type MediaUploadKind } from "./editor/SlashMenu";
+import { TaskBadgeDecorator } from "./editor/TaskBadgeExtension";
 import { WikilinkDecorator } from "./editor/WikilinkExtension";
 import { WikilinkMenu } from "./editor/WikilinkMenu";
 
@@ -116,6 +117,7 @@ export function PageEditor() {
       TableCell,
       Callout,
       MediaAttachment,
+      TaskBadgeDecorator,
       WikilinkDecorator,
     ],
     content: note ? markdownToEditorHtml(note.body) : "",

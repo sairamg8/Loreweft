@@ -173,6 +173,107 @@ impl Vault {
         Ok(())
     }
 
+    /// Recursively lists all non-hidden folders (up to 8 levels deep), skipping `exclude_dir` (e.g. `Assets`).
+    pub fn list_folders(&self, exclude_dir: &str) -> Result<Vec<PathBuf>, VaultError> {
+        let mut results = Vec::new();
+        self.walk_folders(&self.root, 0, exclude_dir, &mut results)?;
+        results.sort();
+        Ok(results)
+    }
+
+    fn walk_folders(
+        &self,
+        dir: &Path,
+        depth: usize,
+        exclude_dir: &str,
+        acc: &mut Vec<PathBuf>,
+    ) -> Result<(), VaultError> {
+        if depth >= 8 {
+            return Ok(());
+        }
+        for entry in fs::read_dir(dir)? {
+            let entry = entry?;
+            let path = entry.path();
+            if !path.is_dir() {
+                continue;
+            }
+            if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
+                if name.starts_with('.') {
+                    continue;
+                }
+                if depth == 0 && !exclude_dir.is_empty() && name.eq_ignore_ascii_case(exclude_dir) {
+                    continue;
+                }
+            }
+            if let Ok(rel) = path.strip_prefix(&self.root) {
+                acc.push(rel.to_path_buf());
+                self.walk_folders(&path, depth + 1, exclude_dir, acc)?;
+            }
+        }
+        Ok(())
+    }
+
+    /// Creates a folder (up to 8 levels deep) inside the vault safely.
+    pub fn create_folder(&self, rel_path: &Path) -> Result<(), VaultError> {
+        let depth = rel_path.components().count();
+        if depth == 0 || depth > 8 {
+            return Err(VaultError::InvalidPath(format!(
+                "Folder nesting depth must be 1..=8 (got {})",
+                depth
+            )));
+        }
+        let full = self.resolve_safe_path(rel_path)?;
+        fs::create_dir_all(full)?;
+        Ok(())
+    }
+
+    /// Renames or moves a folder safely inside the vault (rejects moving into itself).
+    pub fn rename_folder(&self, from_rel: &Path, to_rel: &Path) -> Result<(), VaultError> {
+        let depth = to_rel.components().count();
+        if depth == 0 || depth > 8 {
+            return Err(VaultError::InvalidPath(format!(
+                "Target folder nesting depth must be 1..=8 (got {})",
+                depth
+            )));
+        }
+        if to_rel.starts_with(from_rel) && to_rel != from_rel {
+            return Err(VaultError::InvalidPath(
+                "Cannot move a folder inside itself".to_string(),
+            ));
+        }
+        let from_full = self.resolve_safe_path(from_rel)?;
+        let to_full = self.resolve_safe_path(to_rel)?;
+        if !from_full.exists() {
+            fs::create_dir_all(&to_full)?;
+            return Ok(());
+        }
+        if to_full.exists() {
+            return Err(VaultError::InvalidPath(format!(
+                "Target folder already exists: {:?}",
+                to_rel
+            )));
+        }
+        if let Some(parent) = to_full.parent() {
+            fs::create_dir_all(parent)?;
+        }
+        fs::rename(from_full, to_full)?;
+        Ok(())
+    }
+
+    /// Safely deletes a folder inside the vault.
+    pub fn delete_folder(&self, rel_path: &Path, recursive: bool) -> Result<(), VaultError> {
+        let full = self.resolve_safe_path(rel_path)?;
+        if !full.exists() || !full.is_dir() {
+            return Ok(());
+        }
+        if recursive {
+            fs::remove_dir_all(full)?;
+        } else {
+            fs::remove_dir(full)?;
+        }
+        Ok(())
+    }
+
     /// Allocates a collision-free relative path inside `folder` (appending ` 2`, ` 3`, ... if occupied
     /// by a different file than `current_rel`).
     pub fn allocate_unique_rel_path(
@@ -281,6 +382,28 @@ mod tests {
         ));
         assert!(matches!(
             vault.read_note(Path::new("/etc/passwd")),
+            Err(VaultError::InvalidPath(_))
+        ));
+
+        // Nested folder CRUD & depth/cycle guards
+        vault
+            .create_folder(Path::new("Work/2026/Q4"))
+            .expect("create nested folder");
+        let folders = vault.list_folders("Assets").expect("list folders");
+        assert!(folders.contains(&PathBuf::from("Work/2026/Q4")));
+
+        assert!(matches!(
+            vault.rename_folder(Path::new("Work"), Path::new("Work/Sub")),
+            Err(VaultError::InvalidPath(_))
+        ));
+        vault
+            .rename_folder(Path::new("Work/2026"), Path::new("Work/FY26"))
+            .expect("rename folder");
+        let folders_after = vault.list_folders("Assets").expect("list after rename");
+        assert!(folders_after.contains(&PathBuf::from("Work/FY26/Q4")));
+
+        assert!(matches!(
+            vault.create_folder(Path::new("1/2/3/4/5/6/7/8/9")),
             Err(VaultError::InvalidPath(_))
         ));
 

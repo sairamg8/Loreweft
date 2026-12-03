@@ -6,6 +6,12 @@ import {
   revokeWorkspaceObjectUrls,
 } from "../lib/assetResolver";
 import {
+  addDaysToDateStr,
+  computePendingCarryForwards,
+  formatLocalDate,
+  mergeCarryForwardsIntoBody,
+} from "../lib/dailyTasks";
+import {
   decryptVaultPayload,
   encryptVaultPayload,
   mergeNotesSafely,
@@ -29,7 +35,9 @@ import {
 } from "../lib/indexedDbStorage";
 import {
   computeNoteRelPath,
+  createDiskFolder,
   deleteDiskAttachment,
+  deleteDiskFolder,
   deleteDiskNote,
   dtoToVaultNote,
   getDefaultVaultPath,
@@ -45,6 +53,7 @@ import {
   pickVaultFolder,
   readDiskAttachmentBytes,
   removeDesktopWorkspace,
+  renameDiskFolder,
   revealPathInOs,
   saveDiskAttachmentBytes,
   saveDiskBoards,
@@ -407,6 +416,37 @@ async function flushAllPendingWrites(): Promise<void> {
   await Promise.all(notePromises);
 }
 
+export const MAX_FOLDER_DEPTH = 8;
+
+export function normalizeFolderPath(raw: string): string {
+  return raw
+    .split(/[\\/]+/)
+    .map((seg) =>
+      seg
+        .replace(/[<>:"|?*]/g, "-")
+        .trim()
+        .replace(/^\.+|\.+$/g, "")
+    )
+    .filter((seg) => seg.length > 0 && seg !== "." && seg !== "..")
+    .slice(0, MAX_FOLDER_DEPTH)
+    .join("/");
+}
+
+function expandFolderAncestors(folderList: string[]): string[] {
+  const set = new Set<string>();
+  for (const raw of folderList) {
+    const clean = normalizeFolderPath(raw);
+    if (!clean) continue;
+    const parts = clean.split("/");
+    let acc = "";
+    for (const part of parts) {
+      acc = acc ? `${acc}/${part}` : part;
+      set.add(acc);
+    }
+  }
+  return Array.from(set).sort((a, b) => a.localeCompare(b));
+}
+
 interface CreateWorkspaceInput {
   name: string;
   icon?: string;
@@ -425,6 +465,7 @@ interface VaultStore {
 
   // Active workspace data
   notes: VaultNote[];
+  folders: string[];
   checkpoints: NoteCheckpoint[];
   attachments: VaultAttachment[];
   activeNoteId: string;
@@ -482,6 +523,11 @@ interface VaultStore {
   updateNote: (id: string, patch: Partial<VaultNote>) => void;
   deleteNote: (id: string) => void;
   openDailyNote: () => void;
+  openTomorrowNote: () => void;
+  createFolder: (folderPath: string) => Promise<{ ok: boolean; message?: string }>;
+  renameFolder: (oldPath: string, newPath: string) => Promise<{ ok: boolean; message?: string }>;
+  deleteFolder: (folderPath: string, mode?: "move-to-inbox" | "trash-notes") => Promise<void>;
+  moveNoteToFolder: (noteId: string, targetFolder: string) => void;
 
   saveCheckpoint: (noteId: string, label?: string) => void;
   restoreCheckpoint: (checkpointId: string) => void;
@@ -542,6 +588,7 @@ function buildSnapshotFromState(s: VaultStore): WorkspaceSnapshotData {
   return {
     workspaceId: s.activeWorkspaceId,
     notes: s.notes,
+    folders: s.folders,
     checkpoints: s.checkpoints,
     activeNoteId: s.activeNoteId,
     canvasBoards: s.canvasBoards,
@@ -614,6 +661,7 @@ export const useVaultStore = create<VaultStore>()(
       workspacesReady: false,
 
       notes: SEED_NOTES,
+      folders: expandFolderAncestors(SEED_NOTES.map((n) => n.folder)),
       checkpoints: [],
       attachments: [],
       activeNoteId: SEED_NOTES[0].id,
@@ -960,6 +1008,10 @@ export const useVaultStore = create<VaultStore>()(
               activeWorkspaceId: updatedRecord.id,
               diskVaultPath: target.path,
               notes: loadedNotes,
+              folders: expandFolderAncestors([
+                ...(snap.folders ?? []),
+                ...loadedNotes.map((n) => n.folder),
+              ]),
               activeNoteId: firstLive?.id ?? "",
               checkpoints: [],
               attachments: snap.attachments,
@@ -1011,6 +1063,10 @@ export const useVaultStore = create<VaultStore>()(
             activeWorkspaceId: updatedRecord.id,
             diskVaultPath: null,
             notes: loadedNotes,
+            folders: expandFolderAncestors([
+              ...(snap?.folders ?? []),
+              ...loadedNotes.map((n) => n.folder),
+            ]),
             activeNoteId: firstLive?.id ?? "",
             checkpoints: snap?.checkpoints ?? [],
             attachments,
@@ -1224,6 +1280,7 @@ export const useVaultStore = create<VaultStore>()(
         };
         set((s) => ({
           notes: [note, ...s.notes],
+          folders: expandFolderAncestors([...s.folders, folder]),
           activeNoteId: switchToNew ? id : s.activeNoteId,
           activeMode: switchToNew ? "page" : s.activeMode,
         }));
@@ -1243,6 +1300,9 @@ export const useVaultStore = create<VaultStore>()(
             }
             return n;
           }),
+          ...(patch.folder
+            ? { folders: expandFolderAncestors([...s.folders, patch.folder]) }
+            : {}),
         }));
         if (updated) {
           scheduleDiskNoteSave(get().diskVaultPath, updated);
@@ -1368,20 +1428,175 @@ export const useVaultStore = create<VaultStore>()(
       },
 
       openDailyNote: () => {
-        const today = new Date().toISOString().slice(0, 10);
-        const existing = get().notes.find(
+        const today = formatLocalDate();
+        const state = get();
+        const rollovers = computePendingCarryForwards(state.notes, today);
+        const existing = state.notes.find(
           (n) => !n.trashedAt && n.folder === "Daily" && n.title === today
+        );
+        if (existing) {
+          if (rollovers.length > 0) {
+            const mergedBody = mergeCarryForwardsIntoBody(existing.body, rollovers);
+            get().updateNote(existing.id, { body: mergedBody });
+          }
+          set({ activeNoteId: existing.id, activeMode: "page" });
+          return;
+        }
+        const activeWs = state.workspaces.find((w) => w.id === state.activeWorkspaceId);
+        const id = get().createNote("Daily", today, true, "in-progress");
+        const baseBody = `## ${today} — ${activeWs?.name ?? "Daily"} Focus\n- [ ] Capture today's priorities\n\n## Scratchpad\n`;
+        const finalBody =
+          rollovers.length > 0 ? mergeCarryForwardsIntoBody(baseBody, rollovers) : baseBody;
+        get().updateNote(id, {
+          tags: ["daily"],
+          body: finalBody,
+        });
+      },
+
+      openTomorrowNote: () => {
+        const tomorrow = addDaysToDateStr(formatLocalDate(), 1);
+        const existing = get().notes.find(
+          (n) => !n.trashedAt && n.folder === "Daily" && n.title === tomorrow
         );
         if (existing) {
           set({ activeNoteId: existing.id, activeMode: "page" });
           return;
         }
-        const activeWs = get().workspaces.find((w) => w.id === get().activeWorkspaceId);
-        const id = get().createNote("Daily", today, true, "in-progress");
+        const id = get().createNote("Daily", tomorrow, true, "backlog");
         get().updateNote(id, {
           tags: ["daily"],
-          body: `## ${today} — ${activeWs?.name ?? "Daily"} Focus\n- [ ] Capture key thoughts\n- [ ] Review active tasks\n\n## Scratchpad\n`,
+          body: `## ${tomorrow} — Plan Ahead\n- [ ] Key task for tomorrow 📅${tomorrow}\n\n## Notes\n`,
         });
+      },
+
+      createFolder: async (rawPath) => {
+        const rawParts = rawPath.split(/[\\/]+/).filter(Boolean);
+        if (rawParts.length > MAX_FOLDER_DEPTH) {
+          return { ok: false, message: `Maximum nesting depth is ${MAX_FOLDER_DEPTH} levels.` };
+        }
+        const clean = normalizeFolderPath(rawPath);
+        if (!clean) {
+          return { ok: false, message: "Please enter a valid folder name." };
+        }
+        const exists = get().folders.some((f) => f.toLowerCase() === clean.toLowerCase());
+        if (exists) {
+          return { ok: false, message: `Folder "${clean}" already exists.` };
+        }
+        const vaultPath = get().diskVaultPath;
+        if (vaultPath && isDesktopRuntime()) {
+          try {
+            await createDiskFolder(vaultPath, clean);
+          } catch (err) {
+            return {
+              ok: false,
+              message: err instanceof Error ? err.message : "Failed to create folder on disk.",
+            };
+          }
+        }
+        set((s) => ({
+          folders: expandFolderAncestors([...s.folders, clean]),
+        }));
+        persistActiveWorkspaceSnapshot(get());
+        return { ok: true };
+      },
+
+      renameFolder: async (oldRaw, newRaw) => {
+        const oldPath = normalizeFolderPath(oldRaw);
+        const newPath = normalizeFolderPath(newRaw);
+        if (!oldPath || !newPath || oldPath === newPath) {
+          return { ok: false, message: "Invalid folder name." };
+        }
+        const newParts = newPath.split("/");
+        if (newParts.length > MAX_FOLDER_DEPTH) {
+          return { ok: false, message: `Maximum nesting depth is ${MAX_FOLDER_DEPTH} levels.` };
+        }
+        if (newPath.toLowerCase().startsWith(`${oldPath.toLowerCase()}/`)) {
+          return { ok: false, message: "Cannot move a folder inside itself." };
+        }
+        const collision = get().folders.some(
+          (f) => f.toLowerCase() === newPath.toLowerCase() && f.toLowerCase() !== oldPath.toLowerCase()
+        );
+        if (collision) {
+          return { ok: false, message: `Folder "${newPath}" already exists.` };
+        }
+
+        const vaultPath = get().diskVaultPath;
+        if (vaultPath && isDesktopRuntime()) {
+          await flushAllPendingWrites();
+          try {
+            await renameDiskFolder(vaultPath, oldPath, newPath);
+          } catch (err) {
+            return {
+              ok: false,
+              message: err instanceof Error ? err.message : "Failed to rename folder on disk.",
+            };
+          }
+        }
+
+        const prefix = `${oldPath}/`;
+        const remap = (p: string) =>
+          p === oldPath ? newPath : p.startsWith(prefix) ? `${newPath}/${p.slice(prefix.length)}` : p;
+
+        // Update cached disk path map so future note saves target the moved files cleanly
+        for (const [noteId, rel] of noteDiskPathMap.entries()) {
+          if (rel.startsWith(prefix)) {
+            noteDiskPathMap.set(noteId, `${newPath}/${rel.slice(prefix.length)}`);
+          }
+        }
+
+        set((s) => ({
+          folders: expandFolderAncestors(s.folders.map(remap)),
+          notes: s.notes.map((n) => {
+            const nextFolder = remap(n.folder);
+            return nextFolder === n.folder ? n : { ...n, folder: nextFolder, updatedAt: Date.now() };
+          }),
+        }));
+        persistActiveWorkspaceSnapshot(get());
+        get().markDirty();
+        return { ok: true };
+      },
+
+      deleteFolder: async (rawPath, mode = "move-to-inbox") => {
+        const target = normalizeFolderPath(rawPath);
+        if (!target) return;
+        const prefix = `${target}/`;
+        const inFolder = (f: string) => f === target || f.startsWith(prefix);
+        const affectedNotes = get().notes.filter((n) => !n.trashedAt && inFolder(n.folder));
+
+        if (mode === "move-to-inbox") {
+          for (const n of affectedNotes) {
+            get().updateNote(n.id, { folder: "Inbox" });
+          }
+        } else {
+          for (const n of affectedNotes) {
+            get().deleteNote(n.id);
+          }
+        }
+
+        await flushAllPendingWrites();
+        const vaultPath = get().diskVaultPath;
+        if (vaultPath && isDesktopRuntime()) {
+          await deleteDiskFolder(vaultPath, target, mode === "trash-notes").catch(() => {});
+        }
+
+        set((s) => ({
+          folders: expandFolderAncestors([
+            ...s.folders.filter((f) => !inFolder(f)),
+            ...(mode === "move-to-inbox" && affectedNotes.length > 0 ? ["Inbox"] : []),
+          ]),
+        }));
+        persistActiveWorkspaceSnapshot(get());
+        get().markDirty();
+      },
+
+      moveNoteToFolder: (noteId, rawTarget) => {
+        const clean = normalizeFolderPath(rawTarget) || "Inbox";
+        const note = get().notes.find((n) => n.id === noteId);
+        if (!note || note.folder === clean) return;
+        set((s) => ({
+          folders: expandFolderAncestors([...s.folders, clean]),
+        }));
+        get().updateNote(noteId, { folder: clean });
       },
 
       saveCheckpoint: (noteId, label) => {

@@ -213,6 +213,7 @@ pub struct VaultSnapshotDto {
     pub vault_path: String,
     pub manifest_json: Option<String>,
     pub notes: Vec<DiskNoteDto>,
+    pub folders: Vec<String>,
     pub boards_json: Option<String>,
     pub canvas_json: Option<String>,
     pub collections_json: Option<String>,
@@ -398,6 +399,12 @@ fn vault_open(
     let collections_json = fs::read_to_string(meta_dir.join("collections.json")).ok();
 
     let att_dir = attachments_dir.unwrap_or_else(|| "Assets".to_string());
+    let folders = vault
+        .list_folders(&att_dir)
+        .unwrap_or_default()
+        .into_iter()
+        .map(|p| p.to_string_lossy().replace('\\', "/"))
+        .collect();
     let attachments = list_attachments(&vault, &att_dir)
         .unwrap_or_default()
         .into_iter()
@@ -408,11 +415,44 @@ fn vault_open(
         vault_path,
         manifest_json,
         notes,
+        folders,
         boards_json,
         canvas_json,
         collections_json,
         attachments,
     })
+}
+
+#[tauri::command]
+fn vault_create_folder(vault_path: String, rel_path: String) -> Result<(), String> {
+    let vault = Vault::open(&vault_path).map_err(|e| format!("Failed to open vault: {:?}", e))?;
+    let clean = sanitize_folder(&rel_path);
+    vault
+        .create_folder(Path::new(&clean))
+        .map_err(|e| format!("Failed to create folder: {:?}", e))
+}
+
+#[tauri::command]
+fn vault_rename_folder(vault_path: String, from_rel: String, to_rel: String) -> Result<(), String> {
+    let vault = Vault::open(&vault_path).map_err(|e| format!("Failed to open vault: {:?}", e))?;
+    let clean_from = sanitize_folder(&from_rel);
+    let clean_to = sanitize_folder(&to_rel);
+    vault
+        .rename_folder(Path::new(&clean_from), Path::new(&clean_to))
+        .map_err(|e| format!("Failed to rename folder: {:?}", e))
+}
+
+#[tauri::command]
+fn vault_delete_folder(
+    vault_path: String,
+    rel_path: String,
+    recursive: bool,
+) -> Result<(), String> {
+    let vault = Vault::open(&vault_path).map_err(|e| format!("Failed to open vault: {:?}", e))?;
+    let clean = sanitize_folder(&rel_path);
+    vault
+        .delete_folder(Path::new(&clean), recursive)
+        .map_err(|e| format!("Failed to delete folder: {:?}", e))
 }
 
 #[tauri::command]
@@ -707,6 +747,9 @@ pub fn run() {
             vault_open,
             vault_save_note,
             vault_delete_note,
+            vault_create_folder,
+            vault_rename_folder,
+            vault_delete_folder,
             vault_save_workspace_meta,
             vault_save_boards,
             vault_save_collections,

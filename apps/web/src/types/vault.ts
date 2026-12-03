@@ -142,6 +142,7 @@ export interface SavedCollection {
 export interface WorkspaceSnapshotData {
   workspaceId: string;
   notes: VaultNote[];
+  folders?: string[];
   checkpoints: NoteCheckpoint[];
   activeNoteId: string;
   canvasBoards: CanvasBoard[];

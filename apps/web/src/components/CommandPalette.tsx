@@ -18,6 +18,7 @@ export function CommandPalette({ open, onClose, onOpenSync }: CommandPaletteProp
     setMode,
     setTheme,
     openDailyNote,
+    openTomorrowNote,
     createNote,
   } = useVaultStore();
   const [query, setQuery] = useState("");
@@ -58,7 +59,8 @@ export function CommandPalette({ open, onClose, onOpenSync }: CommandPaletteProp
       })
       .filter((x): x is NonNullable<typeof x> => x !== null),
     ...[
-      { id: "cmd-daily", label: "Open Today's Daily Note", sub: "Command · ⌘D", run: () => openDailyNote() },
+      { id: "cmd-daily", label: "Open Today's Daily Note", sub: "Command · ⌘D (auto carry-forward)", run: () => openDailyNote() },
+      { id: "cmd-tomorrow", label: "Plan Tomorrow's Daily Note", sub: "Command · Schedule ahead", run: () => openTomorrowNote() },
       { id: "cmd-new", label: "Create New Note", sub: "Command", run: () => createNote("Projects", "Untitled Note") },
       { id: "cmd-files", label: "Open Files & Attachment Manager", sub: "View · Upload / Orphans", run: () => setMode("attachments") },
       { id: "cmd-sync", label: "Google Drive E2EE Sync & Backups", sub: "Sync Settings", run: () => onOpenSync() },

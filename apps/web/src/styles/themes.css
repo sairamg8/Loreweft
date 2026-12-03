@@ -40,6 +40,15 @@
   --status-ok: #2e7d5b;
   --status-warn: #b4691e;
   --status-info: #2d6a8e;
+  --carry-t1-bg: rgba(244, 143, 177, 0.2);
+  --carry-t1-fg: #b84467;
+  --carry-t1-border: rgba(244, 143, 177, 0.5);
+  --carry-t2-bg: rgba(233, 86, 128, 0.22);
+  --carry-t2-fg: #be1e55;
+  --carry-t2-border: rgba(233, 86, 128, 0.56);
+  --carry-t3-bg: rgba(214, 31, 86, 0.25);
+  --carry-t3-fg: #9f0e3a;
+  --carry-t3-border: rgba(214, 31, 86, 0.72);
   --canvas-dot: rgba(29, 28, 26, 0.13);
   --shadow-sm: 0 1px 2px rgba(20, 18, 14, 0.05);
   --shadow-md: 0 8px 24px rgba(20, 18, 14, 0.08);
@@ -65,6 +74,15 @@
   --status-ok: #3f7653;
   --status-warn: #b4651c;
   --status-info: #3a6b7c;
+  --carry-t1-bg: rgba(235, 134, 162, 0.22);
+  --carry-t1-fg: #ab4061;
+  --carry-t1-border: rgba(235, 134, 162, 0.5);
+  --carry-t2-bg: rgba(224, 78, 118, 0.24);
+  --carry-t2-fg: #b51f50;
+  --carry-t2-border: rgba(224, 78, 118, 0.58);
+  --carry-t3-bg: rgba(198, 29, 78, 0.26);
+  --carry-t3-fg: #941038;
+  --carry-t3-border: rgba(198, 29, 78, 0.72);
   --canvas-dot: rgba(45, 36, 27, 0.14);
   --shadow-sm: 0 1px 2px rgba(45, 36, 27, 0.06);
   --shadow-md: 0 8px 24px rgba(45, 36, 27, 0.09);
@@ -90,6 +108,15 @@
   --status-ok: #4fa87e;
   --status-warn: #d89648;
   --status-info: #5c9ec4;
+  --carry-t1-bg: rgba(244, 166, 184, 0.14);
+  --carry-t1-fg: #f4b2c4;
+  --carry-t1-border: rgba(244, 166, 184, 0.35);
+  --carry-t2-bg: rgba(236, 98, 138, 0.22);
+  --carry-t2-fg: #f77ba0;
+  --carry-t2-border: rgba(236, 98, 138, 0.52);
+  --carry-t3-bg: rgba(225, 29, 72, 0.3);
+  --carry-t3-fg: #ff628f;
+  --carry-t3-border: rgba(244, 63, 94, 0.72);
   --canvas-dot: rgba(230, 231, 233, 0.12);
   --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.32);
   --shadow-md: 0 10px 28px rgba(0, 0, 0, 0.42);
@@ -115,6 +142,15 @@
   --status-ok: #78a87e;
   --status-warn: #d9934c;
   --status-info: #78a3b8;
+  --carry-t1-bg: rgba(244, 166, 184, 0.14);
+  --carry-t1-fg: #f2b4c2;
+  --carry-t1-border: rgba(244, 166, 184, 0.35);
+  --carry-t2-bg: rgba(235, 96, 136, 0.22);
+  --carry-t2-fg: #f57c9f;
+  --carry-t2-border: rgba(235, 96, 136, 0.52);
+  --carry-t3-bg: rgba(225, 29, 72, 0.32);
+  --carry-t3-fg: #ff618e;
+  --carry-t3-border: rgba(244, 63, 94, 0.72);
   --canvas-dot: rgba(223, 215, 202, 0.13);
   --shadow-sm: 0 1px 2px rgba(0, 0, 0, 0.35);
   --shadow-md: 0 10px 28px rgba(0, 0, 0, 0.46);
@@ -869,4 +905,156 @@ select option {
 }
 .affine-callout[data-callout="danger"] {
   border-left-color: #c85d6b;
+}
+
+/* ============================================================================
+   Carry-Forward 3-Tier Pink → Rose → Deep Crimson Urgency Pills & Folder Tree
+   ============================================================================ */
+.lw-task-token-raw {
+  font-size: 0;
+  opacity: 0;
+  letter-spacing: -1em;
+  pointer-events: none;
+}
+
+.lw-carry-pill,
+.lw-sched-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 3px;
+  margin-left: 6px;
+  padding: 1px 7px;
+  border-radius: 999px;
+  font-size: 11px;
+  font-weight: 600;
+  line-height: 1.45;
+  letter-spacing: 0.01em;
+  vertical-align: middle;
+  user-select: none;
+  border: 1px solid transparent;
+  transition: all 140ms ease;
+}
+
+/* Tier 1 (1–2 days): soft blush pink */
+.lw-carry-pill.tier-1 {
+  background: var(--carry-t1-bg);
+  color: var(--carry-t1-fg);
+  border-color: var(--carry-t1-border);
+}
+
+/* Tier 2 (3–4 days): medium rose pink */
+.lw-carry-pill.tier-2 {
+  background: var(--carry-t2-bg);
+  color: var(--carry-t2-fg);
+  border-color: var(--carry-t2-border);
+}
+
+/* Tier 3 (5+ days): deep crimson pink — subconscious prompt to finish */
+.lw-carry-pill.tier-3 {
+  background: var(--carry-t3-bg);
+  color: var(--carry-t3-fg);
+  border-color: var(--carry-t3-border);
+  box-shadow: 0 0 0 1px color-mix(in srgb, var(--carry-t3-border) 45%, transparent);
+}
+
+.lw-sched-pill.future {
+  background: color-mix(in srgb, var(--status-info) 14%, transparent);
+  color: var(--status-info);
+  border-color: color-mix(in srgb, var(--status-info) 34%, transparent);
+}
+
+.lw-sched-pill.today {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 42%, transparent);
+}
+
+/* Calm visual relief when task is checked off */
+li[data-type="taskItem"][data-checked="true"] .lw-carry-pill,
+li[data-type="taskItem"][data-checked="true"] .lw-sched-pill {
+  background: var(--bg-surface-hover);
+  color: var(--text-muted);
+  border-color: var(--border-subtle);
+  box-shadow: none;
+  opacity: 0.65;
+}
+
+/* Sidebar Daily Notification Bubble */
+.lw-daily-bubble {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 5px;
+  border-radius: 999px;
+  font-size: 10.5px;
+  font-weight: 700;
+  line-height: 1;
+  border: 1px solid transparent;
+}
+.lw-daily-bubble.tier-0 {
+  background: var(--accent-soft);
+  color: var(--accent);
+  border-color: color-mix(in srgb, var(--accent) 35%, transparent);
+}
+.lw-daily-bubble.tier-1 {
+  background: var(--carry-t1-bg);
+  color: var(--carry-t1-fg);
+  border-color: var(--carry-t1-border);
+}
+.lw-daily-bubble.tier-2 {
+  background: var(--carry-t2-bg);
+  color: var(--carry-t2-fg);
+  border-color: var(--carry-t2-border);
+}
+.lw-daily-bubble.tier-3 {
+  background: var(--carry-t3-bg);
+  color: var(--carry-t3-fg);
+  border-color: var(--carry-t3-border);
+}
+
+/* Folder Tree Drag & Hover Controls */
+.lw-folder-row {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 4px;
+  padding: 4px 6px;
+  border-radius: 7px;
+  font-size: 12px;
+  color: var(--text-secondary);
+  cursor: pointer;
+  border: 1px solid transparent;
+  transition: background 110ms ease, border-color 110ms ease;
+}
+.lw-folder-row:hover {
+  background: var(--bg-surface-hover);
+  color: var(--text-primary);
+}
+.lw-folder-row.drag-over {
+  background: var(--accent-soft);
+  border-color: var(--accent);
+  color: var(--text-primary);
+}
+.lw-folder-actions {
+  display: inline-flex;
+  align-items: center;
+  gap: 2px;
+  opacity: 0;
+  transition: opacity 110ms ease;
+}
+.lw-folder-row:hover .lw-folder-actions,
+.lw-folder-row:focus-within .lw-folder-actions {
+  opacity: 1;
+}
+.lw-sidebar-resizer {
+  width: 4px;
+  cursor: col-resize;
+  background: transparent;
+  flex-shrink: 0;
+  transition: background 140ms ease;
+}
+.lw-sidebar-resizer:hover {
+  background: var(--accent);
 }
