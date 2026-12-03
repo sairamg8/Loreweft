@@ -17,9 +17,10 @@ function encodeRelPath(relPath: string): string {
     .join("/");
 }
 
-function isWindowsWebView(): boolean {
+function usesHttpCustomProtocolHost(): boolean {
   if (typeof navigator === "undefined") return false;
-  return /windows/i.test(navigator.userAgent);
+  // Tauri v2 uses `http://<scheme>.localhost/` on Windows WebView2 and Android WebView
+  return /windows|android/i.test(navigator.userAgent);
 }
 
 export function isExternalOrResolvedUrl(src: string): boolean {
@@ -27,7 +28,7 @@ export function isExternalOrResolvedUrl(src: string): boolean {
 }
 
 /**
- * Synchronous URL resolution for Desktop local-folder workspaces or already-cached Web blobs.
+ * Synchronous URL resolution for Desktop/Android local-folder workspaces or already-cached Web blobs.
  */
 export function resolveAssetUrlSync(
   relPath: string,
@@ -39,7 +40,7 @@ export function resolveAssetUrlSync(
 
   if (isDesktopRuntime() && isLocalDiskWorkspace) {
     const encoded = encodeRelPath(relPath);
-    if (isWindowsWebView()) {
+    if (usesHttpCustomProtocolHost()) {
       return `http://loreweft-asset.localhost/${encoded}`;
     }
     return `loreweft-asset://localhost/${encoded}`;

@@ -43,6 +43,18 @@ export function isDesktopRuntime(): boolean {
   return typeof window !== "undefined" && "__TAURI_INTERNALS__" in window;
 }
 
+export function isAndroidTauriRuntime(): boolean {
+  return (
+    isDesktopRuntime() &&
+    typeof navigator !== "undefined" &&
+    /android/i.test(navigator.userAgent)
+  );
+}
+
+export async function createSandboxWorkspacePath(id: string): Promise<string> {
+  return invoke<string>("workspace_create_sandbox_path", { id });
+}
+
 export function computeNoteRelPath(folder: string, title: string): string {
   const cleanFolder = folder
     .split("/")

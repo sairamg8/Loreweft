@@ -1,7 +1,10 @@
 use std::collections::BTreeMap;
 use std::fs;
-use std::io::{Read, Write};
+#[cfg(all(unix, desktop))]
+use std::io::Read;
+use std::io::Write;
 use std::path::{Path, PathBuf};
+#[cfg(desktop)]
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{OnceLock, RwLock};
 use std::time::UNIX_EPOCH;
@@ -11,14 +14,20 @@ use loreweft_core::attachments::{list_attachments, mime_from_path, save_attachme
 use loreweft_core::frontmatter::{NoteFrontmatter, ParsedNote};
 use loreweft_core::vault::Vault;
 use serde::{Deserialize, Serialize};
+#[cfg(desktop)]
 use tauri::menu::{MenuBuilder, MenuItemBuilder};
+#[cfg(desktop)]
 use tauri::tray::{MouseButton, MouseButtonState, TrayIconBuilder, TrayIconEvent};
-use tauri::{AppHandle, Manager, WindowEvent};
+#[cfg(desktop)]
+use tauri::{AppHandle, WindowEvent};
+use tauri::Manager;
 
 mod oauth;
 
+#[cfg(desktop)]
 static TRAY_READY: AtomicBool = AtomicBool::new(false);
 static ACTIVE_VAULT_ROOT: OnceLock<RwLock<Option<PathBuf>>> = OnceLock::new();
+static APP_DATA_DIR: OnceLock<PathBuf> = OnceLock::new();
 
 fn active_vault_lock() -> &'static RwLock<Option<PathBuf>> {
     ACTIVE_VAULT_ROOT.get_or_init(|| RwLock::new(None))
@@ -55,12 +64,26 @@ fn percent_decode(input: &str) -> String {
 }
 
 fn config_dir() -> Result<PathBuf, String> {
-    let home = std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .map_err(|_| "Could not determine user home directory".to_string())?;
-    let dir = PathBuf::from(home).join(".config").join("loreweft");
-    fs::create_dir_all(&dir).map_err(|e| format!("Failed to create config dir: {}", e))?;
-    Ok(dir)
+    #[cfg(mobile)]
+    {
+        let base = APP_DATA_DIR
+            .get()
+            .cloned()
+            .ok_or_else(|| "App data directory not initialized yet".to_string())?;
+        let dir = base.join("config");
+        fs::create_dir_all(&dir).map_err(|e| format!("Failed to create config dir: {}", e))?;
+        return Ok(dir);
+    }
+
+    #[cfg(desktop)]
+    {
+        let home = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .map_err(|_| "Could not determine user home directory".to_string())?;
+        let dir = PathBuf::from(home).join(".config").join("loreweft");
+        fs::create_dir_all(&dir).map_err(|e| format!("Failed to create config dir: {}", e))?;
+        Ok(dir)
+    }
 }
 
 fn workspaces_registry_path() -> Result<PathBuf, String> {
@@ -77,11 +100,19 @@ fn open_path_in_os(path: &Path) -> Result<(), String> {
         .args(["/C", "start", "", &path.to_string_lossy()])
         .spawn();
 
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = path;
+        return Err("External OS file opener is desktop-only.".to_string());
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     status
         .map(|_| ())
         .map_err(|e| format!("Failed to open path in OS: {}", e))
 }
 
+#[cfg(desktop)]
 fn show_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let _ = win.unminimize();
@@ -90,6 +121,7 @@ fn show_main_window(app: &AppHandle) {
     }
 }
 
+#[cfg(desktop)]
 fn toggle_main_window(app: &AppHandle) {
     if let Some(win) = app.get_webview_window("main") {
         let visible = win.is_visible().unwrap_or(false);
@@ -102,7 +134,7 @@ fn toggle_main_window(app: &AppHandle) {
     }
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, desktop))]
 fn instance_socket_path() -> Option<PathBuf> {
     let home = std::env::var("HOME").ok()?;
     let dir = PathBuf::from(home).join(".config").join("loreweft");
@@ -110,7 +142,7 @@ fn instance_socket_path() -> Option<PathBuf> {
     Some(dir.join("instance.sock"))
 }
 
-#[cfg(unix)]
+#[cfg(all(unix, desktop))]
 enum InstanceRole {
     Primary(Option<std::os::unix::net::UnixListener>),
     SecondaryWoken,
@@ -118,7 +150,7 @@ enum InstanceRole {
 
 /// Attempts to wake an already-running background Loreweft instance.
 /// Only exits early when an existing instance explicitly replies `LOREWEFT_ACK`.
-#[cfg(unix)]
+#[cfg(all(unix, desktop))]
 fn acquire_single_instance() -> InstanceRole {
     use std::os::unix::net::{UnixListener, UnixStream};
     use std::time::Duration;
@@ -291,11 +323,42 @@ fn write_registry_list(list: &[WorkspaceRecordDto]) -> Result<(), String> {
 
 #[tauri::command]
 fn default_vault_path() -> Result<String, String> {
-    let home = std::env::var("HOME")
-        .or_else(|_| std::env::var("USERPROFILE"))
-        .map_err(|_| "Could not determine user home directory".to_string())?;
-    let path = Path::new(&home).join("LoreweftVault");
-    Ok(path.to_string_lossy().to_string())
+    #[cfg(mobile)]
+    {
+        let base = APP_DATA_DIR
+            .get()
+            .cloned()
+            .ok_or_else(|| "App data directory not initialized yet".to_string())?;
+        let path = base.join("workspaces").join("default");
+        fs::create_dir_all(&path)
+            .map_err(|e| format!("Failed to create default mobile vault: {}", e))?;
+        return Ok(path.to_string_lossy().to_string());
+    }
+
+    #[cfg(desktop)]
+    {
+        let home = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .map_err(|_| "Could not determine user home directory".to_string())?;
+        let path = Path::new(&home).join("LoreweftVault");
+        Ok(path.to_string_lossy().to_string())
+    }
+}
+
+#[tauri::command]
+fn workspace_create_sandbox_path(id: String) -> Result<String, String> {
+    let safe_id = sanitize_path_segment(&id);
+    let base = if let Some(app_dir) = APP_DATA_DIR.get() {
+        app_dir.join("workspaces")
+    } else {
+        let home = std::env::var("HOME")
+            .or_else(|_| std::env::var("USERPROFILE"))
+            .map_err(|_| "Could not determine home directory".to_string())?;
+        PathBuf::from(home).join("LoreweftWorkspaces")
+    };
+    let dir = base.join(safe_id);
+    fs::create_dir_all(&dir).map_err(|e| format!("Failed to create workspace dir: {}", e))?;
+    Ok(dir.to_string_lossy().to_string())
 }
 
 #[tauri::command]
@@ -619,13 +682,13 @@ fn vault_open_attachment_external(vault_path: String, rel_path: String) -> Resul
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
 pub fn run() {
-    #[cfg(unix)]
+    #[cfg(all(unix, desktop))]
     let instance_listener = match acquire_single_instance() {
         InstanceRole::Primary(listener) => listener,
         InstanceRole::SecondaryWoken => return,
     };
 
-    tauri::Builder::default()
+    let builder = tauri::Builder::default()
         .plugin(tauri_plugin_dialog::init())
         .register_uri_scheme_protocol("loreweft-asset", |_ctx, request| {
             let build_error = |status: u16, msg: &str| {
@@ -667,7 +730,18 @@ pub fn run() {
                 .unwrap()
         })
         .setup(move |app| {
-            #[cfg(unix)]
+            if let Ok(data_dir) = app.path().app_data_dir() {
+                let _ = fs::create_dir_all(&data_dir);
+                let _ = APP_DATA_DIR.set(data_dir.clone());
+                #[cfg(mobile)]
+                {
+                    let mobile_cfg = data_dir.join("config");
+                    let _ = fs::create_dir_all(&mobile_cfg);
+                    oauth::set_app_config_dir(&mobile_cfg);
+                }
+            }
+
+            #[cfg(all(unix, desktop))]
             if let Some(listener) = instance_listener {
                 let app_handle = app.handle().clone();
                 std::thread::spawn(move || {
@@ -687,59 +761,67 @@ pub fn run() {
                 });
             }
 
-            let show_item =
-                MenuItemBuilder::with_id("show", "Show / Hide Loreweft").build(app)?;
-            let quit_item = MenuItemBuilder::with_id("quit", "Quit Loreweft").build(app)?;
-            let menu = MenuBuilder::new(app)
-                .item(&show_item)
-                .separator()
-                .item(&quit_item)
-                .build()?;
+            #[cfg(desktop)]
+            {
+                let show_item =
+                    MenuItemBuilder::with_id("show", "Show / Hide Loreweft").build(app)?;
+                let quit_item = MenuItemBuilder::with_id("quit", "Quit Loreweft").build(app)?;
+                let menu = MenuBuilder::new(app)
+                    .item(&show_item)
+                    .separator()
+                    .item(&quit_item)
+                    .build()?;
 
-            let mut tray_builder = TrayIconBuilder::with_id("loreweft-tray")
-                .tooltip("Loreweft — Running in background")
-                .menu(&menu)
-                .show_menu_on_left_click(false)
-                .on_menu_event(|app, event| match event.id().as_ref() {
-                    "show" => toggle_main_window(app),
-                    "quit" => {
-                        #[cfg(unix)]
-                        if let Some(p) = instance_socket_path() {
-                            let _ = fs::remove_file(p);
+                let mut tray_builder = TrayIconBuilder::with_id("loreweft-tray")
+                    .tooltip("Loreweft — Running in background")
+                    .menu(&menu)
+                    .show_menu_on_left_click(false)
+                    .on_menu_event(|app, event| match event.id().as_ref() {
+                        "show" => toggle_main_window(app),
+                        "quit" => {
+                            #[cfg(unix)]
+                            if let Some(p) = instance_socket_path() {
+                                let _ = fs::remove_file(p);
+                            }
+                            app.exit(0);
                         }
-                        app.exit(0);
-                    }
-                    _ => {}
-                })
-                .on_tray_icon_event(|tray, event| {
-                    if let TrayIconEvent::Click {
-                        button: MouseButton::Left,
-                        button_state: MouseButtonState::Up,
-                        ..
-                    } = event
-                    {
-                        toggle_main_window(tray.app_handle());
-                    }
-                });
+                        _ => {}
+                    })
+                    .on_tray_icon_event(|tray, event| {
+                        if let TrayIconEvent::Click {
+                            button: MouseButton::Left,
+                            button_state: MouseButtonState::Up,
+                            ..
+                        } = event
+                        {
+                            toggle_main_window(tray.app_handle());
+                        }
+                    });
 
-            if let Some(icon) = app.default_window_icon().cloned() {
-                tray_builder = tray_builder.icon(icon);
-            }
-            if tray_builder.build(app).is_ok() {
-                TRAY_READY.store(true, Ordering::SeqCst);
-            }
-            Ok(())
-        })
-        .on_window_event(|window, event| {
-            if let WindowEvent::CloseRequested { api, .. } = event {
-                if window.label() == "main" && TRAY_READY.load(Ordering::SeqCst) {
-                    api.prevent_close();
-                    let _ = window.hide();
+                if let Some(icon) = app.default_window_icon().cloned() {
+                    tray_builder = tray_builder.icon(icon);
+                }
+                if tray_builder.build(app).is_ok() {
+                    TRAY_READY.store(true, Ordering::SeqCst);
                 }
             }
-        })
+            Ok(())
+        });
+
+    #[cfg(desktop)]
+    let builder = builder.on_window_event(|window, event| {
+        if let WindowEvent::CloseRequested { api, .. } = event {
+            if window.label() == "main" && TRAY_READY.load(Ordering::SeqCst) {
+                api.prevent_close();
+                let _ = window.hide();
+            }
+        }
+    });
+
+    builder
         .invoke_handler(tauri::generate_handler![
             default_vault_path,
+            workspace_create_sandbox_path,
             workspace_list,
             workspace_upsert_registry,
             workspace_remove_registry,

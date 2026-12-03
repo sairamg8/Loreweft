@@ -44,12 +44,40 @@ const buildDesktop = !args.has("--android-only");
 const buildAndroid = !args.has("--desktop-only");
 const skipChecks = args.has("--skip-checks");
 
-function run(label, cmd, cmdArgs, cwd = ROOT_DIR) {
+function resolveAndroidEnv() {
+  const env = { ...process.env };
+  const home = process.env.HOME || process.env.USERPROFILE || "";
+
+  if (!env.ANDROID_HOME && home) {
+    const candidate = path.join(home, "Android/Sdk");
+    if (fs.existsSync(candidate)) env.ANDROID_HOME = candidate;
+  }
+  if (env.ANDROID_HOME && !env.NDK_HOME) {
+    const ndkRoot = path.join(env.ANDROID_HOME, "ndk");
+    if (fs.existsSync(ndkRoot)) {
+      const versions = fs.readdirSync(ndkRoot).filter((d) => !d.startsWith(".")).sort();
+      if (versions.length > 0) {
+        env.NDK_HOME = path.join(ndkRoot, versions[versions.length - 1]);
+      }
+    }
+  }
+  // Gradle / AGP requires JDK 17 or 21 (avoid JDK 25 incompatibility when sdkman JDK 21 exists)
+  if (home) {
+    const jdk21 = path.join(home, ".sdkman/candidates/java/21.0.5-tem");
+    if (fs.existsSync(jdk21)) {
+      env.JAVA_HOME = jdk21;
+      env.PATH = `${path.join(jdk21, "bin")}:${env.PATH || ""}`;
+    }
+  }
+  return env;
+}
+
+function run(label, cmd, cmdArgs, cwd = ROOT_DIR, customEnv = process.env) {
   console.log(`\n==> ${label}`);
   const res = spawnSync(cmd, cmdArgs, {
     cwd,
     stdio: "inherit",
-    env: process.env,
+    env: customEnv,
   });
   if (res.status !== 0) {
     throw new Error(`Step failed (${cmd} ${cmdArgs.join(" ")}) with exit code ${res.status}`);
@@ -158,7 +186,14 @@ function tryBuildAndroid() {
   const standaloneAndroidDir = path.join(ROOT_DIR, "apps/android/android");
 
   if (fs.existsSync(tauriAndroidDir)) {
-    run("Building Android APK via Tauri v2", "pnpm", ["--filter", "@loreweft/web", "tauri", "android", "build", "--apk"]);
+    const androidEnv = resolveAndroidEnv();
+    run(
+      "Building Android APK via Tauri v2",
+      "pnpm",
+      ["--filter", "@loreweft/web", "tauri", "android", "build", "--apk"],
+      ROOT_DIR,
+      androidEnv
+    );
     const apks = findFiles(path.join(tauriAndroidDir, "app/build/outputs/apk"), ".apk");
     if (apks.length === 0) {
       throw new Error("Tauri Android build succeeded but no .apk found in outputs/apk");

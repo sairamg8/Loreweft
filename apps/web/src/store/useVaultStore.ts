@@ -36,6 +36,7 @@ import {
 import {
   computeNoteRelPath,
   createDiskFolder,
+  createSandboxWorkspacePath,
   deleteDiskAttachment,
   deleteDiskFolder,
   deleteDiskNote,
@@ -44,6 +45,7 @@ import {
   getDesktopGoogleAccessToken,
   getDesktopGoogleOAuthStatus,
   importDiskAttachmentFile,
+  isAndroidTauriRuntime,
   isDesktopRuntime,
   listDesktopWorkspaces,
   listDiskAttachments,
@@ -809,9 +811,13 @@ export const useVaultStore = create<VaultStore>()(
         let targetPath: string | null = null;
         if (input.storageKind === "local-folder") {
           if (!isDesktopRuntime()) {
-            return { ok: false, message: "Local folder workspaces require the Loreweft Desktop app." };
+            return { ok: false, message: "Local folder workspaces require the Loreweft Desktop or Android app." };
           }
-          targetPath = input.folderPath ?? (await pickVaultFolder(`Choose folder for "${cleanName}"`));
+          if (isAndroidTauriRuntime()) {
+            targetPath = input.folderPath ?? (await createSandboxWorkspacePath(wsId));
+          } else {
+            targetPath = input.folderPath ?? (await pickVaultFolder(`Choose folder for "${cleanName}"`));
+          }
           if (!targetPath) {
             return { ok: false, message: "Folder selection cancelled." };
           }

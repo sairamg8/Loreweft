@@ -2,14 +2,23 @@ use std::collections::HashMap;
 use std::fs;
 use std::io::{Read, Write};
 use std::net::TcpListener;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
+#[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::process::Command;
+use std::sync::OnceLock;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
 use base64::Engine;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
+
+static MOBILE_CONFIG_DIR: OnceLock<PathBuf> = OnceLock::new();
+
+#[allow(dead_code)]
+pub fn set_app_config_dir(dir: &Path) {
+    let _ = MOBILE_CONFIG_DIR.set(dir.to_path_buf());
+}
 
 const GOOGLE_AUTH_URI: &str = "https://accounts.google.com/o/oauth2/v2/auth";
 const GOOGLE_TOKEN_URI: &str = "https://oauth2.googleapis.com/token";
@@ -86,6 +95,10 @@ fn home_dir() -> Result<PathBuf, String> {
 }
 
 fn loreweft_config_dir() -> Result<PathBuf, String> {
+    if let Some(dir) = MOBILE_CONFIG_DIR.get() {
+        fs::create_dir_all(dir).map_err(|e| format!("Failed to create config dir: {}", e))?;
+        return Ok(dir.clone());
+    }
     let dir = home_dir()?.join(".config").join("loreweft");
     fs::create_dir_all(&dir).map_err(|e| format!("Failed to create config dir: {}", e))?;
     Ok(dir)
@@ -259,6 +272,16 @@ fn open_browser(url: &str) -> Result<(), String> {
     #[cfg(target_os = "windows")]
     let status = Command::new("cmd").args(["/C", "start", "", url]).spawn();
 
+    #[cfg(any(target_os = "android", target_os = "ios"))]
+    {
+        let _ = url;
+        return Err(
+            "Native mobile OAuth browser launch is not wired yet — use Manual Token or Encrypted Backup in Sync settings."
+                .to_string(),
+        );
+    }
+
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
     status
         .map(|_| ())
         .map_err(|e| format!("Failed to open browser: {}", e))

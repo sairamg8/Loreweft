@@ -12,7 +12,7 @@ import {
   Trash2,
   X,
 } from "lucide-react";
-import { isDesktopRuntime } from "../lib/nativeVault";
+import { isAndroidTauriRuntime, isDesktopRuntime } from "../lib/nativeVault";
 import {
   selectLiveNotes,
   useVaultStore,
@@ -54,6 +54,7 @@ export function WorkspaceSwitcher({ onSwitched }: WorkspaceSwitcherProps) {
 
   const wrapRef = useRef<HTMLDivElement>(null);
   const desktop = isDesktopRuntime();
+  const androidNative = isAndroidTauriRuntime();
   const activeWs = workspaces.find((w) => w.id === activeWorkspaceId) ?? workspaces[0];
   const liveCount = selectLiveNotes(notes).length;
 
@@ -389,7 +390,7 @@ export function WorkspaceSwitcher({ onSwitched }: WorkspaceSwitcherProps) {
             >
               <Plus size={13} style={{ color: "var(--accent)" }} /> New Workspace
             </button>
-            {desktop && (
+            {desktop && !androidNative && (
               <button
                 className="icon-btn"
                 style={{ width: "100%", justifyContent: "flex-start", fontSize: 12 }}
@@ -402,7 +403,7 @@ export function WorkspaceSwitcher({ onSwitched }: WorkspaceSwitcherProps) {
                 <FolderOpen size={13} style={{ color: "var(--accent)" }} /> Open Local Folder / Obsidian Vault
               </button>
             )}
-            {desktop && activeWs?.path && (
+            {desktop && !androidNative && activeWs?.path && (
               <button
                 className="icon-btn"
                 style={{ width: "100%", justifyContent: "flex-start", fontSize: 12 }}
@@ -622,7 +623,7 @@ export function WorkspaceSwitcher({ onSwitched }: WorkspaceSwitcherProps) {
                 {busy
                   ? "Working..."
                   : modalMode === "create"
-                  ? storageKind === "local-folder"
+                  ? storageKind === "local-folder" && !androidNative
                     ? "Choose Folder & Create"
                     : "Create Workspace"
                   : "Save Changes"}

@@ -22,7 +22,7 @@ import {
 } from "lucide-react";
 import { getDailyTaskSummary } from "../lib/dailyTasks";
 import { formatRelativeTime } from "../lib/markdown";
-import { isDesktopRuntime } from "../lib/nativeVault";
+import { isAndroidTauriRuntime, isDesktopRuntime } from "../lib/nativeVault";
 import { MAX_FOLDER_DEPTH, useVaultStore } from "../store/useVaultStore";
 import type { VaultNote } from "../types/vault";
 import { WorkspaceSwitcher } from "./WorkspaceSwitcher";
@@ -135,7 +135,7 @@ export function Sidebar({ onOpenSync }: SidebarProps) {
   const [folderError, setFolderError] = useState<string | null>(null);
   const resizingRef = useRef(false);
 
-  const desktopMode = isDesktopRuntime();
+  const desktopMode = isDesktopRuntime() && !isAndroidTauriRuntime();
   const activeBoardName =
     canvasBoards.find((b) => b.id === activeCanvasBoardId)?.name ?? "Main Canvas";
   const vaultFolderName = diskVaultPath

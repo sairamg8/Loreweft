@@ -195,13 +195,15 @@ button, input, select, textarea {
 }
 
 .topbar {
-  height: 46px;
+  height: calc(46px + env(safe-area-inset-top, 0px));
+  padding-top: env(safe-area-inset-top, 0px);
   flex-shrink: 0;
   display: flex;
   align-items: center;
   justify-content: space-between;
   gap: 12px;
-  padding: 0 14px;
+  padding-left: 14px;
+  padding-right: 14px;
   background: var(--bg-sidebar);
   border-bottom: 1px solid var(--border-subtle);
   font-size: 13px;
@@ -816,17 +818,30 @@ select option {
   display: none;
 }
 
+.mobile-editor-bar {
+  display: none;
+}
+
+@media (hover: none) {
+  .lw-folder-actions {
+    opacity: 0.85;
+  }
+}
+
 @media (max-width: 900px) {
+  .lw-sidebar-resizer {
+    display: none;
+  }
   .drawer-backdrop {
     display: block;
     position: fixed;
-    inset: 46px 0 0 0;
+    inset: calc(46px + env(safe-area-inset-top, 0px)) 0 0 0;
     background: rgba(0, 0, 0, 0.42);
     z-index: 35;
   }
   .sidebar {
     position: fixed;
-    top: 46px;
+    top: calc(46px + env(safe-area-inset-top, 0px));
     bottom: 0;
     left: 0;
     z-index: 40;
@@ -835,7 +850,7 @@ select option {
   .inspector {
     display: flex;
     position: fixed;
-    top: 46px;
+    top: calc(46px + env(safe-area-inset-top, 0px));
     bottom: 0;
     right: 0;
     z-index: 40;
@@ -847,6 +862,9 @@ select option {
   .mode-bar {
     display: none;
   }
+  .page-scroll {
+    padding: 20px 16px 88px;
+  }
   .affine-editor-wrap {
     padding-left: 0;
     margin-left: 0;
@@ -854,15 +872,41 @@ select option {
   .affine-block-gutter {
     display: none;
   }
+  .mobile-editor-bar {
+    display: flex;
+    align-items: center;
+    gap: 6px;
+    padding: 6px 10px;
+    border-top: 1px solid var(--border-subtle);
+    background: var(--bg-sidebar);
+    overflow-x: auto;
+    flex-shrink: 0;
+    -webkit-overflow-scrolling: touch;
+  }
+  .mobile-editor-chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    height: 30px;
+    padding: 0 10px;
+    border-radius: 8px;
+    border: 1px solid var(--border-subtle);
+    background: var(--bg-surface);
+    color: var(--text-primary);
+    font-size: 12px;
+    font-weight: 500;
+    white-space: nowrap;
+    flex-shrink: 0;
+  }
   .mobile-bottom-nav {
     display: flex;
     align-items: center;
     justify-content: space-around;
-    height: 54px;
+    height: calc(54px + env(safe-area-inset-bottom, 0px));
     flex-shrink: 0;
     background: var(--bg-sidebar);
     border-top: 1px solid var(--border-subtle);
-    padding: 0 4px;
+    padding: 0 4px env(safe-area-inset-bottom, 0px);
     z-index: 30;
   }
   .mobile-nav-btn {

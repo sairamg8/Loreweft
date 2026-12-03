@@ -14,18 +14,25 @@ import Link from "@tiptap/extension-link";
 import {
   ArrowDown,
   ArrowUp,
+  Calendar,
+  CheckSquare,
   ChevronDown,
   ChevronRight,
   Copy,
   GripVertical,
+  Heading2,
+  Link2,
   Paperclip,
   Plus,
+  Redo2,
   Search,
   Star,
   Trash2,
+  Undo2,
   X,
 } from "lucide-react";
 import { getAttachmentKind } from "../lib/assetResolver";
+import { addDaysToDateStr, formatLocalDate } from "../lib/dailyTasks";
 import { editorJsonToMarkdown, markdownToEditorHtml } from "../lib/editorMarkdown";
 import { isDesktopRuntime } from "../lib/nativeVault";
 import { useVaultStore } from "../store/useVaultStore";
@@ -472,7 +479,8 @@ export function PageEditor() {
   const activeCalloutKind = (editor?.getAttributes("callout").kind as CalloutKind | undefined) ?? "tip";
 
   return (
-    <div className="page-scroll">
+    <div style={{ flex: 1, minHeight: 0, display: "flex", flexDirection: "column" }}>
+      <div className="page-scroll">
       {/* In-Page Find & Replace Bar (Ctrl/⌘F) */}
       {findOpen && (
         <div
@@ -988,6 +996,82 @@ export function PageEditor() {
           range={wikiState.range}
           onClose={() => setWikiState((s) => ({ ...s, open: false }))}
         />
+      )}
+      </div>
+
+      {/* Android / Mobile Quick Formatting Toolbar (shown on <= 768px) */}
+      {editor && (
+        <div
+          className="mobile-editor-bar"
+          onMouseDown={(e) => e.preventDefault()}
+          aria-label="Mobile Editor Actions"
+        >
+          <button className="mobile-editor-chip" onClick={insertBlockAndSlash} title="Slash commands">
+            <Plus size={13} /> /
+          </button>
+          <button
+            className="mobile-editor-chip"
+            onClick={() => editor.chain().focus().toggleTaskList().run()}
+            title="To-do checkbox"
+          >
+            <CheckSquare size={13} /> Task
+          </button>
+          <button
+            className="mobile-editor-chip"
+            onClick={() => editor.chain().focus().toggleHeading({ level: 2 }).run()}
+            title="Heading 2"
+          >
+            <Heading2 size={13} /> H2
+          </button>
+          <button
+            className="mobile-editor-chip"
+            onClick={() => {
+              editor.chain().focus().insertContent("[[").run();
+              const pos = editor.state.selection.from;
+              const coords = editor.view.coordsAtPos(pos);
+              setWikiState({
+                open: true,
+                query: "",
+                position: { top: coords.bottom, left: coords.left },
+                range: { from: pos - 2, to: pos },
+              });
+            }}
+            title="Insert [[Wikilink]]"
+          >
+            <Link2 size={13} /> Link
+          </button>
+          <button
+            className="mobile-editor-chip"
+            onClick={() => {
+              const tomorrow = addDaysToDateStr(formatLocalDate(), 1);
+              editor.chain().focus().insertContent(` 📅${tomorrow} `).run();
+            }}
+            title="Schedule for tomorrow"
+          >
+            <Calendar size={13} /> Tomorrow
+          </button>
+          <button
+            className="mobile-editor-chip"
+            onClick={() => void triggerMediaUpload("all")}
+            title="Attach image or file"
+          >
+            <Paperclip size={13} /> Attach
+          </button>
+          <button
+            className="mobile-editor-chip"
+            onClick={() => editor.chain().focus().undo().run()}
+            title="Undo"
+          >
+            <Undo2 size={13} />
+          </button>
+          <button
+            className="mobile-editor-chip"
+            onClick={() => editor.chain().focus().redo().run()}
+            title="Redo"
+          >
+            <Redo2 size={13} />
+          </button>
+        </div>
       )}
     </div>
   );
