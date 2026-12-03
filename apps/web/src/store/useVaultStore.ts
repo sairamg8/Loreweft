@@ -7,18 +7,70 @@ import {
   pushEncryptedVaultToDrive,
   type EncryptedEnvelope,
 } from "../lib/gdriveSync";
+import {
+  computeNoteRelPath,
+  deleteDiskNote,
+  dtoToVaultNote,
+  getDefaultVaultPath,
+  getDesktopGoogleAccessToken,
+  getDesktopGoogleOAuthStatus,
+  isDesktopRuntime,
+  openDiskVault,
+  pickVaultFolder,
+  saveDiskCanvas,
+  saveDiskNote,
+} from "../lib/nativeVault";
 import type {
+  CanvasBoard,
   CanvasEdge,
   CanvasNode,
+  ConnectorMarker,
+  ConnectorRouting,
   FontPreset,
   NoteCheckpoint,
   NoteStatus,
+  SavedCollection,
   SyncState,
   ThemeMode,
   TypographySettings,
   VaultNote,
   WorkspaceMode,
 } from "../types/vault";
+
+const diskSaveTimers = new Map<string, ReturnType<typeof setTimeout>>();
+const noteDiskPathMap = new Map<string, string>();
+let diskCanvasTimer: ReturnType<typeof setTimeout> | null = null;
+
+function scheduleDiskCanvasSave(
+  vaultPath: string | null,
+  nodes: CanvasNode[],
+  edges: CanvasEdge[]
+) {
+  if (!vaultPath || !isDesktopRuntime()) return;
+  if (diskCanvasTimer) clearTimeout(diskCanvasTimer);
+  diskCanvasTimer = setTimeout(() => {
+    diskCanvasTimer = null;
+    saveDiskCanvas(vaultPath, nodes, edges).catch(() => {});
+  }, 400);
+}
+
+function scheduleDiskNoteSave(vaultPath: string | null, note: VaultNote) {
+  if (!vaultPath || !isDesktopRuntime()) return;
+  const existing = diskSaveTimers.get(note.id);
+  if (existing) clearTimeout(existing);
+  const timer = setTimeout(() => {
+    diskSaveTimers.delete(note.id);
+    const prevRel = noteDiskPathMap.get(note.id);
+    saveDiskNote(vaultPath, note, prevRel)
+      .then((nextRel) => {
+        noteDiskPathMap.set(note.id, nextRel);
+      })
+      .catch(() => {
+        // Keep in-memory state intact if disk write fails transiently
+      });
+  }, 250);
+  diskSaveTimers.set(note.id, timer);
+}
 
 function uid(prefix: string): string {
   const rand = Math.random().toString(36).slice(2, 6).toUpperCase();
@@ -161,7 +213,13 @@ interface VaultStore {
   activeTagFilter: string | null;
   canvasNodes: CanvasNode[];
   canvasEdges: CanvasEdge[];
+  canvasBoards: CanvasBoard[];
+  activeCanvasBoardId: string;
+  canvasHistoryPast: Array<{ nodes: CanvasNode[]; edges: CanvasEdge[] }>;
+  canvasHistoryFuture: Array<{ nodes: CanvasNode[]; edges: CanvasEdge[] }>;
+  savedCollections: SavedCollection[];
   sync: SyncState;
+  diskVaultPath: string | null;
   // Kept in memory only (never persisted to localStorage) for security
   gdriveAccessToken: string;
   vaultPassphrase: string;
@@ -186,12 +244,35 @@ interface VaultStore {
   restoreCheckpoint: (checkpointId: string) => void;
 
   moveCanvasNode: (id: string, x: number, y: number) => void;
-  addStickyNode: () => void;
-  addNoteCard: (noteId: string) => void;
+  addStickyNode: (pos?: { x: number; y: number }) => string;
+  addNoteCard: (noteId: string, pos?: { x: number; y: number }) => string;
+  addCanvasNode: (node: Omit<CanvasNode, "id">) => string;
+  updateCanvasNodes: (updater: (nodes: CanvasNode[]) => CanvasNode[], recordHistory?: boolean) => void;
+  updateCanvasEdges: (updater: (edges: CanvasEdge[]) => CanvasEdge[], recordHistory?: boolean) => void;
+  pushCanvasHistory: () => void;
+  undoCanvas: () => void;
+  redoCanvas: () => void;
   updateStickyNode: (id: string, text: string) => void;
   updateStickyTitle: (id: string, title: string) => void;
   deleteCanvasNode: (id: string) => void;
-  addCanvasEdge: (from: string, to: string, label?: string) => void;
+  deleteCanvasSelection: (nodeIds: string[], edgeIds?: string[]) => void;
+  duplicateCanvasNodes: (nodeIds: string[]) => string[];
+  promoteStickyToNote: (nodeId: string) => void;
+  addCanvasEdge: (
+    from: string,
+    to: string,
+    label?: string,
+    opts?: { routing?: ConnectorRouting; startMarker?: ConnectorMarker; endMarker?: ConnectorMarker }
+  ) => string | null;
+  createCanvasBoard: (name: string) => string;
+  switchCanvasBoard: (boardId: string) => void;
+  renameCanvasBoard: (boardId: string, name: string) => void;
+  deleteCanvasBoard: (boardId: string) => void;
+  toggleFavoriteNote: (id: string) => void;
+  restoreTrashedNote: (id: string) => void;
+  permanentlyDeleteNote: (id: string) => void;
+  addSavedCollection: (col: Omit<SavedCollection, "id">) => void;
+  deleteSavedCollection: (id: string) => void;
 
   setOffline: (offline: boolean) => void;
   configureSyncCredentials: (token: string, passphrase: string) => void;
@@ -199,6 +280,8 @@ interface VaultStore {
   pullFromGoogleDrive: () => Promise<{ ok: boolean; message: string }>;
   exportEncryptedBackup: (passphrase: string) => Promise<EncryptedEnvelope>;
   importEncryptedBackup: (envelope: EncryptedEnvelope, passphrase: string) => Promise<void>;
+  openLocalVault: (explicitPath?: string) => Promise<{ ok: boolean; message: string }>;
+  initDesktopVault: () => Promise<void>;
   markDirty: () => void;
 }
 
@@ -223,6 +306,24 @@ export const useVaultStore = create<VaultStore>()(
       activeTagFilter: null,
       canvasNodes: SEED_CANVAS_NODES,
       canvasEdges: SEED_CANVAS_EDGES,
+      canvasBoards: [
+        {
+          id: "board_arch",
+          name: "Architecture",
+          nodes: SEED_CANVAS_NODES,
+          edges: SEED_CANVAS_EDGES,
+          updatedAt: Date.now(),
+        },
+      ],
+      activeCanvasBoardId: "board_arch",
+      canvasHistoryPast: [],
+      canvasHistoryFuture: [],
+      savedCollections: [
+        { id: "col_all", name: "All Notes", filterStatus: "all", viewMode: "table" },
+        { id: "col_active", name: "In Progress", filterStatus: "in-progress", viewMode: "kanban" },
+        { id: "col_fav", name: "Favorites", onlyFavorites: true, viewMode: "table" },
+      ],
+      diskVaultPath: null,
       gdriveAccessToken: "",
       vaultPassphrase: "",
       sync: {
@@ -267,20 +368,62 @@ export const useVaultStore = create<VaultStore>()(
           activeNoteId: switchToNew ? id : s.activeNoteId,
           activeMode: switchToNew ? "page" : s.activeMode,
         }));
+        scheduleDiskNoteSave(get().diskVaultPath, note);
         get().markDirty();
         return id;
       },
 
       updateNote: (id, patch) => {
+        let updated: VaultNote | null = null;
         set((s) => ({
-          notes: s.notes.map((n) =>
-            n.id === id ? { ...n, ...patch, updatedAt: Date.now() } : n
-          ),
+          notes: s.notes.map((n) => {
+            if (n.id === id) {
+              updated = { ...n, ...patch, updatedAt: Date.now() };
+              return updated;
+            }
+            return n;
+          }),
         }));
+        if (updated) {
+          scheduleDiskNoteSave(get().diskVaultPath, updated);
+        }
         get().markDirty();
       },
 
       deleteNote: (id) => {
+        // Soft-delete to Trash so notes are always recoverable!
+        set((s) => {
+          const activeNonTrashed = s.notes.filter((n) => !n.trashedAt && n.id !== id);
+          return {
+            notes: s.notes.map((n) => (n.id === id ? { ...n, trashedAt: Date.now() } : n)),
+            activeNoteId:
+              s.activeNoteId === id
+                ? activeNonTrashed[0]?.id ?? s.activeNoteId
+                : s.activeNoteId,
+          };
+        });
+        get().markDirty();
+      },
+
+      toggleFavoriteNote: (id) => {
+        set((s) => ({
+          notes: s.notes.map((n) => (n.id === id ? { ...n, favorite: !n.favorite } : n)),
+        }));
+        get().markDirty();
+      },
+
+      restoreTrashedNote: (id) => {
+        set((s) => ({
+          notes: s.notes.map((n) => (n.id === id ? { ...n, trashedAt: null } : n)),
+          activeNoteId: id,
+          activeMode: "page",
+        }));
+        get().markDirty();
+      },
+
+      permanentlyDeleteNote: (id) => {
+        const target = get().notes.find((n) => n.id === id);
+        const vaultPath = get().diskVaultPath;
         set((s) => {
           const remaining = s.notes.filter((n) => n.id !== id);
           if (remaining.length === 0) return s;
@@ -297,7 +440,24 @@ export const useVaultStore = create<VaultStore>()(
             checkpoints: s.checkpoints.filter((cp) => cp.noteId !== id),
           };
         });
+        if (target && vaultPath && isDesktopRuntime()) {
+          const rel = noteDiskPathMap.get(id) ?? computeNoteRelPath(target.folder, target.title);
+          noteDiskPathMap.delete(id);
+          deleteDiskNote(vaultPath, rel).catch(() => {});
+        }
         get().markDirty();
+      },
+
+      addSavedCollection: (col) => {
+        set((s) => ({
+          savedCollections: [...s.savedCollections, { ...col, id: uid("COL") }],
+        }));
+      },
+
+      deleteSavedCollection: (id) => {
+        set((s) => ({
+          savedCollections: s.savedCollections.filter((c) => c.id !== id),
+        }));
       },
 
       openDailyNote: () => {
@@ -334,81 +494,314 @@ export const useVaultStore = create<VaultStore>()(
         get().updateNote(cp.noteId, { title: cp.title, body: cp.body });
       },
 
+      pushCanvasHistory: () => {
+        set((s) => ({
+          canvasHistoryPast: [
+            ...s.canvasHistoryPast.slice(-59),
+            { nodes: s.canvasNodes, edges: s.canvasEdges },
+          ],
+          canvasHistoryFuture: [],
+        }));
+      },
+
+      undoCanvas: () => {
+        const { canvasHistoryPast, canvasNodes, canvasEdges, activeCanvasBoardId, diskVaultPath } = get();
+        if (canvasHistoryPast.length === 0) return;
+        const previous = canvasHistoryPast[canvasHistoryPast.length - 1];
+        set((s) => ({
+          canvasNodes: previous.nodes,
+          canvasEdges: previous.edges,
+          canvasBoards: s.canvasBoards.map((b) =>
+            b.id === activeCanvasBoardId
+              ? { ...b, nodes: previous.nodes, edges: previous.edges, updatedAt: Date.now() }
+              : b
+          ),
+          canvasHistoryPast: s.canvasHistoryPast.slice(0, -1),
+          canvasHistoryFuture: [{ nodes: canvasNodes, edges: canvasEdges }, ...s.canvasHistoryFuture.slice(0, 59)],
+        }));
+        scheduleDiskCanvasSave(diskVaultPath, previous.nodes, previous.edges);
+      },
+
+      redoCanvas: () => {
+        const { canvasHistoryFuture, canvasNodes, canvasEdges, activeCanvasBoardId, diskVaultPath } = get();
+        if (canvasHistoryFuture.length === 0) return;
+        const next = canvasHistoryFuture[0];
+        set((s) => ({
+          canvasNodes: next.nodes,
+          canvasEdges: next.edges,
+          canvasBoards: s.canvasBoards.map((b) =>
+            b.id === activeCanvasBoardId
+              ? { ...b, nodes: next.nodes, edges: next.edges, updatedAt: Date.now() }
+              : b
+          ),
+          canvasHistoryPast: [...s.canvasHistoryPast.slice(-59), { nodes: canvasNodes, edges: canvasEdges }],
+          canvasHistoryFuture: s.canvasHistoryFuture.slice(1),
+        }));
+        scheduleDiskCanvasSave(diskVaultPath, next.nodes, next.edges);
+      },
+
       moveCanvasNode: (id, x, y) => {
-        set((s) => ({
-          canvasNodes: s.canvasNodes.map((n) => (n.id === id ? { ...n, x, y } : n)),
-        }));
+        set((s) => {
+          const nextNodes = s.canvasNodes.map((n) => (n.id === id ? { ...n, x, y } : n));
+          return {
+            canvasNodes: nextNodes,
+            canvasBoards: s.canvasBoards.map((b) =>
+              b.id === s.activeCanvasBoardId ? { ...b, nodes: nextNodes, updatedAt: Date.now() } : b
+            ),
+          };
+        });
       },
 
-      addStickyNode: () => {
+      addCanvasNode: (nodeInput) => {
+        get().pushCanvasHistory();
         const id = uid("CN");
-        set((s) => ({
-          canvasNodes: [
-            ...s.canvasNodes,
-            {
-              id,
-              type: "sticky",
-              title: "New Idea",
-              text: "Click to edit this canvas card...",
-              x: 160 + Math.round(Math.random() * 160),
-              y: 160 + Math.round(Math.random() * 120),
-              w: 260,
-              h: 135,
-            },
-          ],
-        }));
+        const maxZ = get().canvasNodes.reduce((m, n) => Math.max(m, n.zIndex ?? 0), 0);
+        const created: CanvasNode = {
+          ...nodeInput,
+          id,
+          zIndex: nodeInput.zIndex ?? (nodeInput.type === "frame" ? -1 : maxZ + 1),
+        };
+        set((s) => {
+          const nextNodes = [...s.canvasNodes, created];
+          scheduleDiskCanvasSave(s.diskVaultPath, nextNodes, s.canvasEdges);
+          return {
+            canvasNodes: nextNodes,
+            canvasBoards: s.canvasBoards.map((b) =>
+              b.id === s.activeCanvasBoardId ? { ...b, nodes: nextNodes, updatedAt: Date.now() } : b
+            ),
+          };
+        });
+        get().markDirty();
+        return id;
+      },
+
+      updateCanvasNodes: (updater, recordHistory = false) => {
+        if (recordHistory) get().pushCanvasHistory();
+        set((s) => {
+          const nextNodes = updater(s.canvasNodes);
+          scheduleDiskCanvasSave(s.diskVaultPath, nextNodes, s.canvasEdges);
+          return {
+            canvasNodes: nextNodes,
+            canvasBoards: s.canvasBoards.map((b) =>
+              b.id === s.activeCanvasBoardId ? { ...b, nodes: nextNodes, updatedAt: Date.now() } : b
+            ),
+          };
+        });
         get().markDirty();
       },
 
-      addNoteCard: (noteId) => {
-        const id = uid("CN");
-        set((s) => ({
-          canvasNodes: [
-            ...s.canvasNodes,
-            {
-              id,
-              type: "note",
-              noteId,
-              x: 120 + Math.round(Math.random() * 200),
-              y: 120 + Math.round(Math.random() * 140),
-              w: 310,
-              h: 185,
-            },
-          ],
-        }));
+      updateCanvasEdges: (updater, recordHistory = false) => {
+        if (recordHistory) get().pushCanvasHistory();
+        set((s) => {
+          const nextEdges = updater(s.canvasEdges);
+          scheduleDiskCanvasSave(s.diskVaultPath, s.canvasNodes, nextEdges);
+          return {
+            canvasEdges: nextEdges,
+            canvasBoards: s.canvasBoards.map((b) =>
+              b.id === s.activeCanvasBoardId ? { ...b, edges: nextEdges, updatedAt: Date.now() } : b
+            ),
+          };
+        });
         get().markDirty();
+      },
+
+      addStickyNode: (pos) => {
+        return get().addCanvasNode({
+          type: "sticky",
+          title: "New Idea",
+          text: "Click to edit this canvas card...",
+          x: pos?.x ?? 160 + Math.round(Math.random() * 160),
+          y: pos?.y ?? 160 + Math.round(Math.random() * 120),
+          w: 260,
+          h: 140,
+        });
+      },
+
+      addNoteCard: (noteId, pos) => {
+        return get().addCanvasNode({
+          type: "note",
+          noteId,
+          x: pos?.x ?? 120 + Math.round(Math.random() * 200),
+          y: pos?.y ?? 120 + Math.round(Math.random() * 140),
+          w: 340,
+          h: 220,
+        });
       },
 
       updateStickyNode: (id, text) => {
-        set((s) => ({
-          canvasNodes: s.canvasNodes.map((n) => (n.id === id ? { ...n, text } : n)),
-        }));
-        get().markDirty();
+        get().updateCanvasNodes((nodes) => nodes.map((n) => (n.id === id ? { ...n, text } : n)));
       },
 
       updateStickyTitle: (id, title) => {
-        set((s) => ({
-          canvasNodes: s.canvasNodes.map((n) => (n.id === id ? { ...n, title } : n)),
-        }));
-        get().markDirty();
+        get().updateCanvasNodes((nodes) => nodes.map((n) => (n.id === id ? { ...n, title } : n)));
       },
 
       deleteCanvasNode: (id) => {
-        set((s) => ({
-          canvasNodes: s.canvasNodes.filter((n) => n.id !== id),
-          canvasEdges: s.canvasEdges.filter((e) => e.from !== id && e.to !== id),
-        }));
+        get().deleteCanvasSelection([id]);
+      },
+
+      deleteCanvasSelection: (nodeIds, edgeIds = []) => {
+        if (nodeIds.length === 0 && edgeIds.length === 0) return;
+        get().pushCanvasHistory();
+        const nodeSet = new Set(nodeIds);
+        const edgeSet = new Set(edgeIds);
+        set((s) => {
+          const nextNodes = s.canvasNodes.filter((n) => !nodeSet.has(n.id) || n.locked);
+          const removedIds = new Set(
+            s.canvasNodes.filter((n) => nodeSet.has(n.id) && !n.locked).map((n) => n.id)
+          );
+          const nextEdges = s.canvasEdges.filter(
+            (e) => !edgeSet.has(e.id) && !removedIds.has(e.from) && !removedIds.has(e.to)
+          );
+          scheduleDiskCanvasSave(s.diskVaultPath, nextNodes, nextEdges);
+          return {
+            canvasNodes: nextNodes,
+            canvasEdges: nextEdges,
+            canvasBoards: s.canvasBoards.map((b) =>
+              b.id === s.activeCanvasBoardId
+                ? { ...b, nodes: nextNodes, edges: nextEdges, updatedAt: Date.now() }
+                : b
+            ),
+          };
+        });
         get().markDirty();
       },
 
-      addCanvasEdge: (from, to, label = "") => {
-        if (from === to) return;
-        const exists = get().canvasEdges.some((e) => e.from === from && e.to === to);
-        if (exists) return;
-        set((s) => ({
-          canvasEdges: [...s.canvasEdges, { id: uid("CE"), from, to, label }],
-        }));
+      duplicateCanvasNodes: (nodeIds) => {
+        const nodeSet = new Set(nodeIds);
+        const sources = get().canvasNodes.filter((n) => nodeSet.has(n.id));
+        if (sources.length === 0) return [];
+        get().pushCanvasHistory();
+        const idMap = new Map<string, string>();
+        const copies: CanvasNode[] = sources.map((n) => {
+          const newId = uid("CN");
+          idMap.set(n.id, newId);
+          return { ...n, id: newId, x: n.x + 28, y: n.y + 28, locked: false };
+        });
+        const edgeCopies: CanvasEdge[] = get()
+          .canvasEdges.filter((e) => idMap.has(e.from) && idMap.has(e.to))
+          .map((e) => ({
+            ...e,
+            id: uid("CE"),
+            from: idMap.get(e.from)!,
+            to: idMap.get(e.to)!,
+          }));
+        set((s) => {
+          const nextNodes = [...s.canvasNodes, ...copies];
+          const nextEdges = [...s.canvasEdges, ...edgeCopies];
+          scheduleDiskCanvasSave(s.diskVaultPath, nextNodes, nextEdges);
+          return {
+            canvasNodes: nextNodes,
+            canvasEdges: nextEdges,
+            canvasBoards: s.canvasBoards.map((b) =>
+              b.id === s.activeCanvasBoardId
+                ? { ...b, nodes: nextNodes, edges: nextEdges, updatedAt: Date.now() }
+                : b
+            ),
+          };
+        });
         get().markDirty();
+        return copies.map((c) => c.id);
+      },
+
+      promoteStickyToNote: (nodeId) => {
+        const node = get().canvasNodes.find((n) => n.id === nodeId && n.type === "sticky");
+        if (!node) return;
+        const newNoteId = get().createNote("Inbox", node.title || "Canvas Note", false, "backlog");
+        get().updateNote(newNoteId, { body: node.text || "" });
+        get().updateCanvasNodes(
+          (nodes) =>
+            nodes.map((n) =>
+              n.id === nodeId
+                ? { ...n, type: "note", noteId: newNoteId, w: Math.max(n.w, 320), h: Math.max(n.h, 200) }
+                : n
+            ),
+          true
+        );
+      },
+
+      addCanvasEdge: (from, to, label = "", opts) => {
+        if (from === to) return null;
+        const exists = get().canvasEdges.some((e) => e.from === from && e.to === to);
+        if (exists) return null;
+        get().pushCanvasHistory();
+        const id = uid("CE");
+        const edge: CanvasEdge = {
+          id,
+          from,
+          to,
+          label,
+          routing: opts?.routing ?? "curve",
+          startMarker: opts?.startMarker ?? "none",
+          endMarker: opts?.endMarker ?? "arrow",
+        };
+        set((s) => {
+          const nextEdges = [...s.canvasEdges, edge];
+          scheduleDiskCanvasSave(s.diskVaultPath, s.canvasNodes, nextEdges);
+          return {
+            canvasEdges: nextEdges,
+            canvasBoards: s.canvasBoards.map((b) =>
+              b.id === s.activeCanvasBoardId ? { ...b, edges: nextEdges, updatedAt: Date.now() } : b
+            ),
+          };
+        });
+        get().markDirty();
+        return id;
+      },
+
+      createCanvasBoard: (name) => {
+        const id = uid("BRD");
+        const board: CanvasBoard = {
+          id,
+          name: name.trim() || `Canvas ${get().canvasBoards.length + 1}`,
+          nodes: [],
+          edges: [],
+          updatedAt: Date.now(),
+        };
+        set((s) => ({
+          canvasBoards: [...s.canvasBoards, board],
+          activeCanvasBoardId: id,
+          canvasNodes: [],
+          canvasEdges: [],
+          canvasHistoryPast: [],
+          canvasHistoryFuture: [],
+        }));
+        return id;
+      },
+
+      switchCanvasBoard: (boardId) => {
+        const board = get().canvasBoards.find((b) => b.id === boardId);
+        if (!board) return;
+        set({
+          activeCanvasBoardId: board.id,
+          canvasNodes: board.nodes,
+          canvasEdges: board.edges,
+          canvasHistoryPast: [],
+          canvasHistoryFuture: [],
+        });
+      },
+
+      renameCanvasBoard: (boardId, name) => {
+        set((s) => ({
+          canvasBoards: s.canvasBoards.map((b) =>
+            b.id === boardId ? { ...b, name: name.trim() || b.name, updatedAt: Date.now() } : b
+          ),
+        }));
+      },
+
+      deleteCanvasBoard: (boardId) => {
+        const boards = get().canvasBoards;
+        if (boards.length <= 1) return;
+        const remaining = boards.filter((b) => b.id !== boardId);
+        const nextActive = remaining[0];
+        set({
+          canvasBoards: remaining,
+          activeCanvasBoardId: nextActive.id,
+          canvasNodes: nextActive.nodes,
+          canvasEdges: nextActive.edges,
+          canvasHistoryPast: [],
+          canvasHistoryFuture: [],
+        });
       },
 
       setOffline: (offline) => {
@@ -445,14 +838,28 @@ export const useVaultStore = create<VaultStore>()(
       pushToGoogleDrive: async () => {
         const { gdriveAccessToken, vaultPassphrase, notes, canvasNodes, canvasEdges, sync } = get();
         if (sync.offline) return { ok: false, message: "Cannot push while in Offline mode." };
-        if (!gdriveAccessToken || vaultPassphrase.length < 6) {
-          return { ok: false, message: "Provide a Google Drive OAuth token and a passphrase (6+ chars)." };
+        if (vaultPassphrase.length < 6) {
+          return { ok: false, message: "Enter your vault E2EE passphrase (at least 6 characters)." };
         }
         set((s) => ({ sync: { ...s.sync, status: "syncing", lastError: undefined } }));
         try {
+          let token = gdriveAccessToken.trim();
+          if (!token && isDesktopRuntime()) {
+            token = await getDesktopGoogleAccessToken();
+            set({ gdriveAccessToken: token });
+          }
+          if (!token) {
+            set((s) => ({ sync: { ...s.sync, status: "local" } }));
+            return {
+              ok: false,
+              message: isDesktopRuntime()
+                ? "Sign in with Google Drive first."
+                : "Provide a Google Drive OAuth token and passphrase.",
+            };
+          }
           const payload: SyncPayload = { notes, canvasNodes, canvasEdges, exportedAt: Date.now() };
           const envelope = await encryptVaultPayload(payload, vaultPassphrase);
-          await pushEncryptedVaultToDrive(gdriveAccessToken, envelope);
+          await pushEncryptedVaultToDrive(token, envelope);
           set((s) => ({
             sync: {
               ...s.sync,
@@ -472,17 +879,37 @@ export const useVaultStore = create<VaultStore>()(
       },
 
       pullFromGoogleDrive: async () => {
-        const { gdriveAccessToken, vaultPassphrase, sync } = get();
+        const { gdriveAccessToken, vaultPassphrase, sync, diskVaultPath } = get();
         if (sync.offline) return { ok: false, message: "Cannot pull while in Offline mode." };
-        if (!gdriveAccessToken || vaultPassphrase.length < 6) {
-          return { ok: false, message: "Provide a Google Drive OAuth token and your vault passphrase." };
+        if (vaultPassphrase.length < 6) {
+          return { ok: false, message: "Enter your vault E2EE passphrase (at least 6 characters)." };
         }
         set((s) => ({ sync: { ...s.sync, status: "syncing", lastError: undefined } }));
         try {
-          const payload = await pullEncryptedVaultFromDrive<SyncPayload>(gdriveAccessToken, vaultPassphrase);
+          let token = gdriveAccessToken.trim();
+          if (!token && isDesktopRuntime()) {
+            token = await getDesktopGoogleAccessToken();
+            set({ gdriveAccessToken: token });
+          }
+          if (!token) {
+            set((s) => ({ sync: { ...s.sync, status: "local" } }));
+            return {
+              ok: false,
+              message: isDesktopRuntime()
+                ? "Sign in with Google Drive first."
+                : "Provide a Google Drive OAuth token and your vault passphrase.",
+            };
+          }
+          const payload = await pullEncryptedVaultFromDrive<SyncPayload>(token, vaultPassphrase);
           if (!payload || !Array.isArray(payload.notes) || payload.notes.length === 0) {
-            set((s) => ({ sync: { ...s.sync, status: "synced" } }));
+            set((s) => ({ sync: { ...s.sync, status: "synced", googleConnected: true } }));
             return { ok: false, message: "No encrypted Loreweft snapshot found in Google Drive yet." };
+          }
+          if (diskVaultPath && isDesktopRuntime()) {
+            for (const note of payload.notes) {
+              const rel = await saveDiskNote(diskVaultPath, note);
+              noteDiskPathMap.set(note.id, rel);
+            }
           }
           set((s) => ({
             notes: payload.notes,
@@ -494,6 +921,7 @@ export const useVaultStore = create<VaultStore>()(
               status: "synced",
               pendingDeltas: 0,
               lastSyncedAt: Date.now(),
+              googleConnected: true,
             },
           }));
           return { ok: true, message: `Pulled & decrypted ${payload.notes.length} notes from Google Drive.` };
@@ -523,6 +951,67 @@ export const useVaultStore = create<VaultStore>()(
         }));
       },
 
+      openLocalVault: async (explicitPath) => {
+        if (!isDesktopRuntime()) {
+          return { ok: false, message: "Local folder vaults require the Loreweft Desktop app." };
+        }
+        try {
+          const chosen = explicitPath ?? (await pickVaultFolder());
+          if (!chosen) return { ok: false, message: "Vault selection cancelled." };
+
+          const snap = await openDiskVault(chosen);
+          noteDiskPathMap.clear();
+
+          if (snap.notes.length > 0) {
+            const loaded = snap.notes.map((dto) => {
+              noteDiskPathMap.set(dto.id, dto.relPath);
+              return dtoToVaultNote(dto);
+            });
+            set((s) => ({
+              diskVaultPath: snap.vaultPath,
+              notes: loaded,
+              activeNoteId: loaded[0].id,
+              sync: { ...s.sync, pendingDeltas: 0 },
+            }));
+          } else {
+            // Seed starter notes as real .md files into a brand-new empty vault folder
+            const currentNotes = get().notes;
+            for (const note of currentNotes) {
+              const rel = await saveDiskNote(snap.vaultPath, note);
+              noteDiskPathMap.set(note.id, rel);
+            }
+            set({ diskVaultPath: snap.vaultPath });
+          }
+
+          return { ok: true, message: `Opened local vault: ${snap.vaultPath}` };
+        } catch (err) {
+          return {
+            ok: false,
+            message: err instanceof Error ? err.message : "Failed to open local vault.",
+          };
+        }
+      },
+
+      initDesktopVault: async () => {
+        if (!isDesktopRuntime()) return;
+        try {
+          const target = get().diskVaultPath ?? (await getDefaultVaultPath());
+          await get().openLocalVault(target);
+        } catch {
+          // Fallback silently to in-memory/localStorage vault
+        }
+        try {
+          const status = await getDesktopGoogleOAuthStatus();
+          if (status.connected) {
+            set((s) => ({
+              sync: { ...s.sync, googleConnected: true },
+            }));
+          }
+        } catch {
+          // Ignore OAuth status probe errors
+        }
+      },
+
       markDirty: () => {
         set((s) => ({
           sync: {
@@ -543,6 +1032,10 @@ export const useVaultStore = create<VaultStore>()(
         typography: s.typography,
         canvasNodes: s.canvasNodes,
         canvasEdges: s.canvasEdges,
+        canvasBoards: s.canvasBoards,
+        activeCanvasBoardId: s.activeCanvasBoardId,
+        savedCollections: s.savedCollections,
+        diskVaultPath: s.diskVaultPath,
       }),
     }
   )

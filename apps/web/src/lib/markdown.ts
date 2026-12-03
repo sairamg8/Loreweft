@@ -1,5 +1,3 @@
-import type { NoteStatus, VaultNote } from "../types/vault";
-
 export interface ExtractedHeading {
   level: number;
   text: string;
@@ -40,54 +38,6 @@ export function extractHeadings(markdown: string): ExtractedHeading[] {
     }
   });
   return out;
-}
-
-export function serializeNoteMarkdown(note: VaultNote): string {
-  const tags = note.tags.join(", ");
-  const safeTitle =
-    note.title.includes(":") || note.title.includes("#")
-      ? `"${note.title.replace(/"/g, '\\"')}"`
-      : note.title;
-  return `---\nid: ${note.id}\ntitle: ${safeTitle}\nstatus: ${note.status}\ntags: [${tags}]\n---\n\n${note.body}`;
-}
-
-export function parseMarkdownIntoNotePatch(raw: string): Partial<VaultNote> {
-  const normalized = raw.replace(/\r\n/g, "\n");
-  const fmMatch = normalized.match(/^---\n([\s\S]*?)\n---\n?([\s\S]*)$/);
-  if (!fmMatch) {
-    return { body: normalized };
-  }
-
-  const fm = fmMatch[1];
-  const body = fmMatch[2].replace(/^\n+/, "");
-  const patch: Partial<VaultNote> = { body };
-
-  const titleMatch = fm.match(/^title:\s*(.+)$/m);
-  if (titleMatch) {
-    let t = titleMatch[1].trim();
-    if (t.length >= 2 && t.startsWith('"') && t.endsWith('"')) {
-      t = t.slice(1, -1).replace(/\\"/g, '"');
-    }
-    patch.title = t;
-  }
-
-  const statusMatch = fm.match(/^status:\s*(.+)$/m);
-  if (statusMatch) {
-    const val = statusMatch[1].trim();
-    if (val === "backlog" || val === "in-progress" || val === "done") {
-      patch.status = val as NoteStatus;
-    }
-  }
-
-  const tagsMatch = fm.match(/^tags:\s*\[([^\]]*)\]/m);
-  if (tagsMatch) {
-    patch.tags = tagsMatch[1]
-      .split(",")
-      .map((t) => t.trim().replace(/^#/, ""))
-      .filter(Boolean);
-  }
-
-  return patch;
 }
 
 export function sanitizeFilename(name: string): string {

@@ -128,6 +128,15 @@ impl Vault {
         fs::rename(&tmp, &full)?;
         Ok(())
     }
+
+    /// Safely deletes a note by vault-relative path, rejecting traversal attempts.
+    pub fn delete_note(&self, rel_path: &Path) -> Result<(), VaultError> {
+        let full = self.resolve_safe_path(rel_path)?;
+        if full.exists() {
+            fs::remove_file(&full)?;
+        }
+        Ok(())
+    }
 }
 
 #[cfg(test)]

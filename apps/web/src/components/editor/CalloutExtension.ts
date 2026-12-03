@@ -1,7 +1,9 @@
 import { mergeAttributes, Node } from "@tiptap/core";
 
+export type CalloutKind = "tip" | "note" | "info" | "warning" | "danger";
+
 export interface CalloutAttributes {
-  kind: "tip" | "note" | "warning";
+  kind: CalloutKind;
 }
 
 export const Callout = Node.create({
@@ -14,7 +16,7 @@ export const Callout = Node.create({
     return {
       kind: {
         default: "tip",
-        parseHTML: (el) => el.getAttribute("data-callout") || "tip",
+        parseHTML: (el) => (el.getAttribute("data-callout") as CalloutKind) || "tip",
         renderHTML: (attrs) => ({ "data-callout": attrs.kind }),
       },
     };

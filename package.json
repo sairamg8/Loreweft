@@ -6,6 +6,8 @@
     "dev": "pnpm --filter @loreweft/web dev",
     "build": "pnpm --filter @loreweft/web build",
     "typecheck": "pnpm --filter @loreweft/web typecheck",
-    "test:rust": "cargo test --workspace"
+    "test:rust": "cargo test --workspace",
+    "desktop:dev": "pnpm --filter @loreweft/web tauri dev",
+    "desktop:build": "pnpm --filter @loreweft/web tauri build"
   }
 }

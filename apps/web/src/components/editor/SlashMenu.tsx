@@ -93,10 +93,10 @@ export const SLASH_COMMANDS: SlashCommandItem[] = [
   },
   {
     id: "callout",
-    label: "Callout",
-    desc: "Highlighted tip or note box",
+    label: "Callout (Tip)",
+    desc: "Highlighted tip box",
     group: "Basic",
-    keywords: ["callout", "tip", "info", "box", "note"],
+    keywords: ["callout", "tip", "box"],
     icon: Lightbulb,
     run: (e) =>
       e
@@ -108,6 +108,48 @@ export const SLASH_COMMANDS: SlashCommandItem[] = [
           content: [
             { type: "paragraph", content: [{ type: "text", marks: [{ type: "bold" }], text: "Tip" }] },
             { type: "paragraph", content: [{ type: "text", text: "Write your key insight here..." }] },
+          ],
+        })
+        .run(),
+  },
+  {
+    id: "callout-note",
+    label: "Callout (Note / Info)",
+    desc: "Context or informational note box",
+    group: "Basic",
+    keywords: ["note", "info", "callout"],
+    icon: Lightbulb,
+    run: (e) =>
+      e
+        .chain()
+        .focus()
+        .insertContent({
+          type: "callout",
+          attrs: { kind: "info" },
+          content: [
+            { type: "paragraph", content: [{ type: "text", marks: [{ type: "bold" }], text: "Note" }] },
+            { type: "paragraph", content: [{ type: "text", text: "Important context..." }] },
+          ],
+        })
+        .run(),
+  },
+  {
+    id: "callout-warning",
+    label: "Callout (Warning)",
+    desc: "Caution or edge-case warning box",
+    group: "Basic",
+    keywords: ["warning", "caution", "alert", "danger", "callout"],
+    icon: Lightbulb,
+    run: (e) =>
+      e
+        .chain()
+        .focus()
+        .insertContent({
+          type: "callout",
+          attrs: { kind: "warning" },
+          content: [
+            { type: "paragraph", content: [{ type: "text", marks: [{ type: "bold" }], text: "Warning" }] },
+            { type: "paragraph", content: [{ type: "text", text: "Watch out for..." }] },
           ],
         })
         .run(),
@@ -156,6 +198,29 @@ export const SLASH_COMMANDS: SlashCommandItem[] = [
     keywords: ["date", "today", "time"],
     icon: Calendar,
     run: (e) => e.chain().focus().insertContent(new Date().toISOString().slice(0, 10)).run(),
+  },
+  {
+    id: "tomorrow",
+    label: "Tomorrow's Date",
+    desc: "Insert tomorrow's ISO date",
+    group: "Structured",
+    keywords: ["tomorrow", "date"],
+    icon: Calendar,
+    run: (e) =>
+      e
+        .chain()
+        .focus()
+        .insertContent(new Date(Date.now() + 86_400_000).toISOString().slice(0, 10))
+        .run(),
+  },
+  {
+    id: "timestamp",
+    label: "Current Timestamp",
+    desc: "Insert local date & time",
+    group: "Structured",
+    keywords: ["now", "time", "timestamp"],
+    icon: Calendar,
+    run: (e) => e.chain().focus().insertContent(new Date().toLocaleString()).run(),
   },
   {
     id: "wikilink",

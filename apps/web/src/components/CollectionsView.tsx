@@ -1,15 +1,27 @@
 import { useState } from "react";
-import { ArrowRight, ArrowUpDown, Plus, Search } from "lucide-react";
+import { ArrowRight, ArrowUpDown, Bookmark, Plus, Search, X } from "lucide-react";
 import { extractWikilinks } from "../lib/markdown";
 import { STATUS_ORDER, useVaultStore } from "../store/useVaultStore";
 import type { NoteStatus } from "../types/vault";
 
 export function CollectionsView() {
-  const { notes, setActiveNote, updateNote, createNote } = useVaultStore();
+  const {
+    notes,
+    savedCollections,
+    setActiveNote,
+    updateNote,
+    createNote,
+    addSavedCollection,
+    deleteSavedCollection,
+  } = useVaultStore();
+  const [activeColId, setActiveColId] = useState<string>(savedCollections[0]?.id ?? "col_all");
   const [view, setView] = useState<"table" | "board">("table");
   const [filter, setFilter] = useState("");
+  const [statusFilter, setStatusFilter] = useState<NoteStatus | "all">("all");
   const [sortBy, setSortBy] = useState<"updatedAt" | "title" | "status">("updatedAt");
   const [sortAsc, setSortAsc] = useState(false);
+
+  const activeCollection = savedCollections.find((c) => c.id === activeColId) ?? savedCollections[0];
 
   const statusLabel: Record<NoteStatus, string> = {
     backlog: "Backlog",
@@ -19,13 +31,25 @@ export function CollectionsView() {
 
   const q = filter.trim().toLowerCase();
   const filtered = notes
-    .filter(
-      (n) =>
+    .filter((n) => !n.trashedAt)
+    .filter((n) => {
+      if (activeCollection?.onlyFavorites && !n.favorite) return false;
+      const effStatus =
+        statusFilter !== "all"
+          ? statusFilter
+          : activeCollection?.filterStatus && activeCollection.filterStatus !== "all"
+          ? activeCollection.filterStatus
+          : "all";
+      if (effStatus !== "all" && n.status !== effStatus) return false;
+      if (activeCollection?.filterTag && !n.tags.includes(activeCollection.filterTag)) return false;
+      if (activeCollection?.filterFolder && n.folder !== activeCollection.filterFolder) return false;
+      return (
         !q ||
         n.title.toLowerCase().includes(q) ||
         n.folder.toLowerCase().includes(q) ||
         n.tags.some((t) => t.toLowerCase().includes(q))
-    )
+      );
+    })
     .sort((a, b) => {
       let cmp = 0;
       if (sortBy === "title") cmp = a.title.localeCompare(b.title);
@@ -33,6 +57,20 @@ export function CollectionsView() {
       else cmp = a.updatedAt - b.updatedAt;
       return sortAsc ? cmp : -cmp;
     });
+
+  const saveCurrentFilterAsCollection = () => {
+    const label = filter.trim()
+      ? `Search: ${filter.trim()}`
+      : statusFilter !== "all"
+      ? `Status: ${statusLabel[statusFilter]}`
+      : `Collection #${savedCollections.length + 1}`;
+    addSavedCollection({
+      name: label,
+      filterStatus: statusFilter,
+      filterTag: filter.trim().startsWith("#") ? filter.trim().slice(1) : undefined,
+      viewMode: view === "board" ? "kanban" : "table",
+    });
+  };
 
   const toggleSort = (col: "updatedAt" | "title" | "status") => {
     if (sortBy === col) setSortAsc((v) => !v);
@@ -104,6 +142,76 @@ export function CollectionsView() {
               <Plus size={13} /> New Note
             </button>
           </div>
+        </div>
+
+        {/* Saved Dynamic Collections Strip (W2) */}
+        <div style={{ display: "flex", alignItems: "center", flexWrap: "wrap", gap: 6 }}>
+          {savedCollections.map((col) => {
+            const active = col.id === activeCollection?.id;
+            return (
+              <div
+                key={col.id}
+                style={{
+                  display: "inline-flex",
+                  alignItems: "center",
+                  gap: 5,
+                  padding: "4px 10px",
+                  borderRadius: 999,
+                  border: `1px solid ${active ? "var(--accent)" : "var(--border-subtle)"}`,
+                  background: active ? "var(--accent-soft)" : "var(--bg-surface)",
+                  color: active ? "var(--accent)" : "var(--text-secondary)",
+                  fontSize: 12,
+                  fontWeight: active ? 600 : 500,
+                }}
+              >
+                <button
+                  onClick={() => {
+                    setActiveColId(col.id);
+                    setStatusFilter("all");
+                    setView(col.viewMode === "kanban" ? "board" : "table");
+                  }}
+                  style={{ background: "none", border: "none", color: "inherit", cursor: "pointer", padding: 0, display: "inline-flex", alignItems: "center", gap: 5 }}
+                >
+                  <Bookmark size={11} />
+                  <span>{col.name}</span>
+                </button>
+                {savedCollections.length > 1 && (
+                  <button
+                    onClick={() => deleteSavedCollection(col.id)}
+                    title="Remove saved collection"
+                    style={{ background: "none", border: "none", color: "var(--text-muted)", cursor: "pointer", padding: 0, display: "inline-flex" }}
+                  >
+                    <X size={11} />
+                  </button>
+                )}
+              </div>
+            );
+          })}
+          <select
+            value={statusFilter}
+            onChange={(e) => setStatusFilter(e.target.value as NoteStatus | "all")}
+            style={{
+              height: 28,
+              borderRadius: 8,
+              border: "1px solid var(--border-subtle)",
+              background: "var(--bg-surface)",
+              fontSize: 11.5,
+              padding: "0 8px",
+            }}
+          >
+            <option value="all">Status: All</option>
+            <option value="backlog">Backlog</option>
+            <option value="in-progress">In Progress</option>
+            <option value="done">Done</option>
+          </select>
+          <button
+            className="icon-btn bordered"
+            onClick={saveCurrentFilterAsCollection}
+            style={{ height: 28, fontSize: 11.5 }}
+            title="Save current filter as a Dynamic Collection"
+          >
+            <Plus size={12} /> Save View
+          </button>
         </div>
 
         {view === "table" ? (

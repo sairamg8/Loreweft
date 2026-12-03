@@ -1,6 +1,26 @@
-import { useRef, useState } from "react";
-import { CloudDownload, CloudUpload, Download, Lock, ShieldCheck, Upload, X } from "lucide-react";
+import { useEffect, useRef, useState } from "react";
+import {
+  CheckCircle2,
+  CloudDownload,
+  CloudUpload,
+  Download,
+  KeyRound,
+  Lock,
+  LogIn,
+  LogOut,
+  ShieldCheck,
+  Upload,
+  X,
+} from "lucide-react";
 import type { EncryptedEnvelope } from "../lib/gdriveSync";
+import {
+  disconnectDesktopGoogleDrive,
+  getDesktopGoogleOAuthStatus,
+  isDesktopRuntime,
+  saveDesktopGoogleOAuthConfig,
+  signInDesktopGoogleDrive,
+  type GoogleOAuthStatusDto,
+} from "../lib/nativeVault";
 import { useVaultStore } from "../store/useVaultStore";
 
 interface SyncModalProps {
@@ -20,17 +40,89 @@ export function SyncModal({ open, onClose }: SyncModalProps) {
     importEncryptedBackup,
   } = useVaultStore();
 
+  const desktopMode = isDesktopRuntime();
   const [token, setToken] = useState(gdriveAccessToken);
   const [passphrase, setPassphrase] = useState(vaultPassphrase);
   const [feedback, setFeedback] = useState<{ ok: boolean; text: string } | null>(null);
   const [busy, setBusy] = useState(false);
+  const [oauthStatus, setOauthStatus] = useState<GoogleOAuthStatusDto | null>(null);
+  const [showClientConfig, setShowClientConfig] = useState(false);
+  const [clientIdInput, setClientIdInput] = useState("");
+  const [clientSecretInput, setClientSecretInput] = useState("");
   const fileInputRef = useRef<HTMLInputElement>(null);
+
+  useEffect(() => {
+    if (!open || !desktopMode) return;
+    getDesktopGoogleOAuthStatus()
+      .then((status) => {
+        setOauthStatus(status);
+        if (!status.configured) setShowClientConfig(true);
+      })
+      .catch(() => {});
+  }, [open, desktopMode]);
 
   if (!open) return null;
 
+  const refreshOAuthStatus = async () => {
+    if (!desktopMode) return;
+    const status = await getDesktopGoogleOAuthStatus();
+    setOauthStatus(status);
+  };
+
+  const handleDesktopSignIn = async () => {
+    setBusy(true);
+    setFeedback({ ok: true, text: "Opening Google sign-in in your browser…" });
+    try {
+      const accessToken = await signInDesktopGoogleDrive();
+      setToken(accessToken);
+      configureSyncCredentials(accessToken, passphrase);
+      await refreshOAuthStatus();
+      setFeedback({ ok: true, text: "Signed in to Google Drive (drive.appdata). Refresh token saved securely." });
+    } catch (err) {
+      setFeedback({ ok: false, text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleDesktopDisconnect = async () => {
+    setBusy(true);
+    try {
+      await disconnectDesktopGoogleDrive();
+      setToken("");
+      configureSyncCredentials("", passphrase);
+      await refreshOAuthStatus();
+      setFeedback({ ok: true, text: "Disconnected Google Drive from this desktop." });
+    } catch (err) {
+      setFeedback({ ok: false, text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
+  const handleSaveClientConfig = async () => {
+    if (!clientIdInput.trim()) {
+      setFeedback({ ok: false, text: "Enter a Google OAuth Desktop Client ID." });
+      return;
+    }
+    setBusy(true);
+    try {
+      await saveDesktopGoogleOAuthConfig(clientIdInput.trim(), clientSecretInput.trim());
+      setClientIdInput("");
+      setClientSecretInput("");
+      setShowClientConfig(false);
+      await refreshOAuthStatus();
+      setFeedback({ ok: true, text: "Saved OAuth client config to ~/.config/loreweft/google_oauth.json." });
+    } catch (err) {
+      setFeedback({ ok: false, text: err instanceof Error ? err.message : String(err) });
+    } finally {
+      setBusy(false);
+    }
+  };
+
   const saveCreds = () => {
     configureSyncCredentials(token, passphrase);
-    setFeedback({ ok: true, text: "Credentials stored in memory for this session (never saved to localStorage)." });
+    setFeedback({ ok: true, text: "Session passphrase updated in memory (never saved to localStorage)." });
   };
 
   const handlePush = async () => {
@@ -39,6 +131,7 @@ export function SyncModal({ open, onClose }: SyncModalProps) {
     const res = await pushToGoogleDrive();
     setBusy(false);
     setFeedback({ ok: res.ok, text: res.message });
+    if (res.ok && desktopMode) await refreshOAuthStatus();
   };
 
   const handlePull = async () => {
@@ -47,6 +140,7 @@ export function SyncModal({ open, onClose }: SyncModalProps) {
     const res = await pullFromGoogleDrive();
     setBusy(false);
     setFeedback({ ok: res.ok, text: res.message });
+    if (res.ok && desktopMode) await refreshOAuthStatus();
   };
 
   const handleExportEncrypted = async () => {
@@ -112,7 +206,9 @@ export function SyncModal({ open, onClose }: SyncModalProps) {
         onClick={(e) => e.stopPropagation()}
         style={{
           width: "100%",
-          maxWidth: 500,
+          maxWidth: 520,
+          maxHeight: "90vh",
+          overflowY: "auto",
           borderRadius: 14,
           border: "1px solid var(--border-subtle)",
           background: "var(--bg-elevated)",
@@ -135,8 +231,140 @@ export function SyncModal({ open, onClose }: SyncModalProps) {
 
         <p style={{ margin: 0, fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.55 }}>
           Your notes and canvas are encrypted locally with <code>PBKDF2-SHA256 + AES-256-GCM</code> before
-          leaving your device. Credentials are kept in RAM only for this session.
+          leaving your device. Your passphrase stays in RAM only.
         </p>
+
+        {/* Desktop Native One-Click Google OAuth 2.0 + PKCE */}
+        {desktopMode && (
+          <div
+            style={{
+              padding: 12,
+              borderRadius: 10,
+              border: "1px solid var(--border-subtle)",
+              background: "var(--bg-surface)",
+              display: "grid",
+              gap: 10,
+            }}
+          >
+            <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+              <div style={{ display: "grid", gap: 2, minWidth: 0 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 600, fontSize: 12.5 }}>
+                  {oauthStatus?.connected ? (
+                    <>
+                      <CheckCircle2 size={14} style={{ color: "var(--status-ok)" }} />
+                      <span>Google Drive Connected</span>
+                    </>
+                  ) : (
+                    <>
+                      <KeyRound size={14} style={{ color: "var(--accent)" }} />
+                      <span>Google Account (Desktop OAuth PKCE)</span>
+                    </>
+                  )}
+                </div>
+                <span style={{ fontSize: 11, color: "var(--text-muted)", fontFamily: "var(--font-mono)" }}>
+                  {oauthStatus?.configured
+                    ? `${oauthStatus.clientIdHint ?? "Configured"} · ${oauthStatus.configSource ?? ""}`
+                    : "No local google_oauth.json detected"}
+                </span>
+              </div>
+
+              <div style={{ display: "flex", gap: 6, flexShrink: 0 }}>
+                {oauthStatus?.connected ? (
+                  <button
+                    disabled={busy}
+                    onClick={handleDesktopDisconnect}
+                    className="icon-btn bordered"
+                    style={{ height: 30, fontSize: 12 }}
+                  >
+                    <LogOut size={13} /> Disconnect
+                  </button>
+                ) : (
+                  <button
+                    disabled={busy || !oauthStatus?.configured || sync.offline}
+                    onClick={handleDesktopSignIn}
+                    style={{
+                      display: "inline-flex",
+                      alignItems: "center",
+                      gap: 6,
+                      height: 30,
+                      padding: "0 12px",
+                      borderRadius: 8,
+                      border: "none",
+                      background: "var(--accent)",
+                      color: "var(--accent-fg)",
+                      fontWeight: 600,
+                      fontSize: 12,
+                      cursor: busy ? "wait" : "pointer",
+                      opacity: !oauthStatus?.configured || sync.offline ? 0.5 : 1,
+                    }}
+                  >
+                    <LogIn size={13} /> Sign in with Google
+                  </button>
+                )}
+              </div>
+            </div>
+
+            <div>
+              <button
+                type="button"
+                onClick={() => setShowClientConfig((v) => !v)}
+                style={{
+                  background: "none",
+                  border: "none",
+                  padding: 0,
+                  color: "var(--link)",
+                  fontSize: 11.5,
+                  cursor: "pointer",
+                }}
+              >
+                {showClientConfig ? "Hide OAuth Client Settings" : "Configure / Override OAuth Client ID"}
+              </button>
+            </div>
+
+            {showClientConfig && (
+              <div style={{ display: "grid", gap: 8, paddingTop: 4 }}>
+                <input
+                  type="text"
+                  value={clientIdInput}
+                  onChange={(e) => setClientIdInput(e.target.value)}
+                  placeholder="Google Desktop OAuth Client ID (.apps.googleusercontent.com)"
+                  style={{
+                    padding: "7px 9px",
+                    borderRadius: 7,
+                    border: "1px solid var(--border-subtle)",
+                    background: "var(--bg-app)",
+                    fontFamily: "var(--font-mono)",
+                    fontSize: 11.5,
+                    outline: "none",
+                  }}
+                />
+                <input
+                  type="password"
+                  value={clientSecretInput}
+                  onChange={(e) => setClientSecretInput(e.target.value)}
+                  placeholder="Client Secret (optional for PKCE desktop clients)"
+                  style={{
+                    padding: "7px 9px",
+                    borderRadius: 7,
+                    border: "1px solid var(--border-subtle)",
+                    background: "var(--bg-app)",
+                    fontFamily: "var(--font-mono)",
+                    fontSize: 11.5,
+                    outline: "none",
+                  }}
+                />
+                <button
+                  disabled={busy}
+                  onClick={handleSaveClientConfig}
+                  className="icon-btn bordered"
+                  style={{ height: 30, justifySelf: "start" }}
+                >
+                  Save to ~/.config/loreweft/google_oauth.json
+                </button>
+              </div>
+            )}
+          </div>
+        )}
 
         <div style={{ display: "grid", gap: 10 }}>
           <label style={{ display: "grid", gap: 4, fontSize: 12 }}>
@@ -158,26 +386,28 @@ export function SyncModal({ open, onClose }: SyncModalProps) {
             />
           </label>
 
-          <label style={{ display: "grid", gap: 4, fontSize: 12 }}>
-            <span style={{ color: "var(--text-secondary)", fontWeight: 500 }}>
-              Google Drive OAuth Access Token (<code>drive.appdata</code> scope)
-            </span>
-            <input
-              type="password"
-              value={token}
-              onChange={(e) => setToken(e.target.value)}
-              placeholder="ya29.a0..."
-              style={{
-                padding: "8px 10px",
-                borderRadius: 8,
-                border: "1px solid var(--border-subtle)",
-                background: "var(--bg-surface)",
-                fontFamily: "var(--font-mono)",
-                fontSize: 12,
-                outline: "none",
-              }}
-            />
-          </label>
+          {!desktopMode && (
+            <label style={{ display: "grid", gap: 4, fontSize: 12 }}>
+              <span style={{ color: "var(--text-secondary)", fontWeight: 500 }}>
+                Google Drive OAuth Access Token (<code>drive.appdata</code> scope)
+              </span>
+              <input
+                type="password"
+                value={token}
+                onChange={(e) => setToken(e.target.value)}
+                placeholder="ya29.a0..."
+                style={{
+                  padding: "8px 10px",
+                  borderRadius: 8,
+                  border: "1px solid var(--border-subtle)",
+                  background: "var(--bg-surface)",
+                  fontFamily: "var(--font-mono)",
+                  fontSize: 12,
+                  outline: "none",
+                }}
+              />
+            </label>
+          )}
         </div>
 
         <div style={{ display: "flex", flexWrap: "wrap", gap: 8 }}>
@@ -211,7 +441,7 @@ export function SyncModal({ open, onClose }: SyncModalProps) {
             <CloudDownload size={14} /> Pull from Drive
           </button>
           <button onClick={saveCreds} className="icon-btn bordered" style={{ height: 34 }}>
-            Save Session
+            Save Passphrase
           </button>
         </div>
 

@@ -1,14 +1,20 @@
+import { useState } from "react";
 import {
   Calendar,
   Cloud,
   CloudOff,
   Folder,
+  FolderOpen,
   GitFork,
   LayoutGrid,
   Plus,
+  RotateCcw,
   Settings2,
+  Star,
+  Trash2,
 } from "lucide-react";
 import { formatRelativeTime } from "../lib/markdown";
+import { isDesktopRuntime } from "../lib/nativeVault";
 import { useVaultStore } from "../store/useVaultStore";
 
 interface SidebarProps {
@@ -22,22 +28,37 @@ export function Sidebar({ onOpenSync }: SidebarProps) {
     activeMode,
     activeTagFilter,
     sync,
+    diskVaultPath,
     setActiveNote,
     setMode,
     setTagFilter,
     createNote,
     openDailyNote,
+    openLocalVault,
+    restoreTrashedNote,
+    permanentlyDeleteNote,
     setOffline,
     setSidebarOpen,
   } = useVaultStore();
+
+  const [trashExpanded, setTrashExpanded] = useState(false);
+
+  const desktopMode = isDesktopRuntime();
+  const vaultFolderName = diskVaultPath
+    ? diskVaultPath.split(/[\\/]/).filter(Boolean).pop() ?? diskVaultPath
+    : "Open Local Vault";
 
   const closeOnMobile = () => {
     if (window.innerWidth <= 900) setSidebarOpen(false);
   };
 
+  const liveNotes = notes.filter((n) => !n.trashedAt);
+  const trashedNotes = notes.filter((n) => Boolean(n.trashedAt));
+  const favoriteNotes = liveNotes.filter((n) => n.favorite);
+
   const filteredNotes = activeTagFilter
-    ? notes.filter((n) => n.tags.includes(activeTagFilter))
-    : notes;
+    ? liveNotes.filter((n) => n.tags.includes(activeTagFilter))
+    : liveNotes;
 
   const folders = filteredNotes.reduce<Record<string, typeof notes>>((acc, note) => {
     if (!acc[note.folder]) acc[note.folder] = [];
@@ -45,7 +66,7 @@ export function Sidebar({ onOpenSync }: SidebarProps) {
     return acc;
   }, {});
 
-  const allTags = Array.from(new Set(notes.flatMap((n) => n.tags))).sort();
+  const allTags = Array.from(new Set(liveNotes.flatMap((n) => n.tags))).sort();
 
   const syncDotColor =
     sync.status === "offline" || sync.status === "error"
@@ -141,8 +162,60 @@ export function Sidebar({ onOpenSync }: SidebarProps) {
         </button>
       </div>
 
-      {/* Vault Tree & Tags */}
+      {/* Vault Tree, Favorites, Tags & Trash */}
       <div style={{ flex: 1, overflowY: "auto", padding: "10px 8px" }}>
+        {favoriteNotes.length > 0 && (
+          <div style={{ marginBottom: 14 }}>
+            <div
+              style={{
+                padding: "0 8px 6px",
+                fontSize: 11,
+                fontWeight: 600,
+                textTransform: "uppercase",
+                letterSpacing: "0.05em",
+                color: "var(--status-warn)",
+                display: "flex",
+                alignItems: "center",
+                gap: 5,
+              }}
+            >
+              <Star size={11} fill="currentColor" />
+              <span>Favorites</span>
+            </div>
+            <div style={{ display: "grid", gap: 2 }}>
+              {favoriteNotes.map((n) => {
+                const isActive = n.id === activeNoteId && activeMode === "page";
+                return (
+                  <button
+                    key={`fav-${n.id}`}
+                    onClick={() => {
+                      setActiveNote(n.id, true);
+                      closeOnMobile();
+                    }}
+                    style={{
+                      width: "100%",
+                      textAlign: "left",
+                      padding: "5px 9px",
+                      borderRadius: 7,
+                      border: `1px solid ${isActive ? "var(--border-subtle)" : "transparent"}`,
+                      background: isActive ? "var(--bg-surface)" : "transparent",
+                      color: isActive ? "var(--text-primary)" : "var(--text-secondary)",
+                      fontWeight: isActive ? 500 : 400,
+                      fontSize: 12.5,
+                      cursor: "pointer",
+                      overflow: "hidden",
+                      textOverflow: "ellipsis",
+                      whiteSpace: "nowrap",
+                    }}
+                  >
+                    {n.icon ? `${n.icon} ` : ""}{n.title}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+        )}
+
         <div
           style={{
             padding: "0 8px 6px",
@@ -178,25 +251,33 @@ export function Sidebar({ onOpenSync }: SidebarProps) {
               style={{
                 display: "flex",
                 alignItems: "center",
-                gap: 6,
+                justifyContent: "space-between",
                 padding: "4px 8px",
                 fontSize: 11,
                 fontWeight: 500,
                 color: "var(--text-secondary)",
               }}
             >
-              <Folder size={12} />
-              <span>{folder}</span>
+              <span style={{ display: "flex", alignItems: "center", gap: 6 }}>
+                <Folder size={12} />
+                <span>{folder}</span>
+              </span>
+              <button
+                onClick={() => createNote(folder, "Untitled Note")}
+                title={`New note in ${folder}`}
+                style={{ background: "none", border: "none", color: "var(--text-muted)", cursor: "pointer", padding: 0, display: "inline-flex" }}
+              >
+                <Plus size={12} />
+              </button>
             </div>
             <div style={{ paddingLeft: 10, display: "grid", gap: 2 }}>
               {folderNotes.map((n) => {
-                const isActive =
-                  n.id === activeNoteId && (activeMode === "page" || activeMode === "source");
+                const isActive = n.id === activeNoteId && activeMode === "page";
                 return (
                   <button
                     key={n.id}
                     onClick={() => {
-                      setActiveNote(n.id, activeMode !== "source");
+                      setActiveNote(n.id, true);
                       closeOnMobile();
                     }}
                     style={{
@@ -215,13 +296,82 @@ export function Sidebar({ onOpenSync }: SidebarProps) {
                       whiteSpace: "nowrap",
                     }}
                   >
-                    {n.title}
+                    {n.icon ? `${n.icon} ` : ""}{n.title}
                   </button>
                 );
               })}
             </div>
           </div>
         ))}
+
+        {/* Trash & Recovery Drawer (W11) */}
+        {trashedNotes.length > 0 && (
+          <div style={{ marginTop: 12 }}>
+            <button
+              onClick={() => setTrashExpanded((v) => !v)}
+              style={{
+                width: "100%",
+                display: "flex",
+                alignItems: "center",
+                justifyContent: "space-between",
+                padding: "5px 8px",
+                background: "none",
+                border: "none",
+                fontSize: 11,
+                fontWeight: 600,
+                textTransform: "uppercase",
+                letterSpacing: "0.05em",
+                color: "var(--text-muted)",
+                cursor: "pointer",
+              }}
+            >
+              <span style={{ display: "flex", alignItems: "center", gap: 5 }}>
+                <Trash2 size={11} /> Trash ({trashedNotes.length})
+              </span>
+              <span>{trashExpanded ? "▾" : "▸"}</span>
+            </button>
+            {trashExpanded && (
+              <div style={{ display: "grid", gap: 4, padding: "4px 6px" }}>
+                {trashedNotes.map((tn) => (
+                  <div
+                    key={tn.id}
+                    style={{
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 4,
+                      padding: "5px 7px",
+                      borderRadius: 6,
+                      background: "var(--bg-surface)",
+                      border: "1px solid var(--border-subtle)",
+                      fontSize: 11.5,
+                    }}
+                  >
+                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap", color: "var(--text-muted)" }}>
+                      {tn.title}
+                    </span>
+                    <span style={{ display: "flex", gap: 4, flexShrink: 0 }}>
+                      <button
+                        onClick={() => restoreTrashedNote(tn.id)}
+                        title="Restore note"
+                        style={{ background: "none", border: "none", color: "var(--status-ok)", cursor: "pointer", padding: 0 }}
+                      >
+                        <RotateCcw size={12} />
+                      </button>
+                      <button
+                        onClick={() => permanentlyDeleteNote(tn.id)}
+                        title="Delete permanently"
+                        style={{ background: "none", border: "none", color: "var(--status-warn)", cursor: "pointer", padding: 0 }}
+                      >
+                        <Trash2 size={12} />
+                      </button>
+                    </span>
+                  </div>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
 
         {/* Tags */}
         <div
@@ -259,6 +409,47 @@ export function Sidebar({ onOpenSync }: SidebarProps) {
           })}
         </div>
       </div>
+
+      {/* Desktop Local Vault Picker (Tauri v2 only) */}
+      {desktopMode && (
+        <div
+          style={{
+            padding: "8px 12px",
+            borderTop: "1px solid var(--border-subtle)",
+            background: "var(--bg-sidebar)",
+            display: "flex",
+            alignItems: "center",
+            justifyContent: "space-between",
+            gap: 8,
+            fontSize: 11.5,
+          }}
+        >
+          <span
+            title={diskVaultPath ?? "Select a local Markdown vault folder"}
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 6,
+              minWidth: 0,
+              color: "var(--text-secondary)",
+              fontFamily: "var(--font-mono)",
+            }}
+          >
+            <FolderOpen size={13} style={{ color: "var(--accent)", flexShrink: 0 }} />
+            <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+              {vaultFolderName}
+            </span>
+          </span>
+          <button
+            className="icon-btn bordered"
+            style={{ height: 24, padding: "0 8px", fontSize: 11 }}
+            onClick={() => void openLocalVault()}
+            title="Switch or open local Markdown vault folder"
+          >
+            Switch
+          </button>
+        </div>
+      )}
 
       {/* Honest Google Drive E2EE Sync Footer */}
       <div

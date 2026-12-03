@@ -1,5 +1,5 @@
 import { useEffect, useState } from "react";
-import { FileCode2, FileText, GitFork, LayoutGrid, Network } from "lucide-react";
+import { FileText, GitFork, LayoutGrid, Network } from "lucide-react";
 import { CollectionsView } from "./components/CollectionsView";
 import { CommandPalette } from "./components/CommandPalette";
 import { GraphView } from "./components/GraphView";
@@ -7,7 +7,6 @@ import { InfiniteCanvas } from "./components/InfiniteCanvas";
 import { PageEditor } from "./components/PageEditor";
 import { RightInspector } from "./components/RightInspector";
 import { Sidebar } from "./components/Sidebar";
-import { SourceEditor } from "./components/SourceEditor";
 import { SyncModal } from "./components/SyncModal";
 import { TopBar } from "./components/TopBar";
 import { FONT_PRESET_MAP, useVaultStore } from "./store/useVaultStore";
@@ -15,7 +14,6 @@ import type { WorkspaceMode } from "./types/vault";
 
 const MOBILE_TABS: Array<{ id: WorkspaceMode; label: string; icon: typeof FileText }> = [
   { id: "page", label: "Page", icon: FileText },
-  { id: "source", label: "Source", icon: FileCode2 },
   { id: "canvas", label: "Canvas", icon: LayoutGrid },
   { id: "collections", label: "Board", icon: GitFork },
   { id: "graph", label: "Graph", icon: Network },
@@ -32,10 +30,16 @@ export function App() {
     setSidebarOpen,
     setInspectorOpen,
     openDailyNote,
+    initDesktopVault,
   } = useVaultStore();
 
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [syncModalOpen, setSyncModalOpen] = useState(false);
+
+  // Auto-open local Markdown vault when running inside Tauri v2 Desktop
+  useEffect(() => {
+    void initDesktopVault();
+  }, [initDesktopVault]);
 
   // Sync active theme (light | warm-light | dark | comfort-dark) to root HTML
   useEffect(() => {
@@ -67,9 +71,6 @@ export function App() {
       if (key === "k" || key === "o") {
         e.preventDefault();
         setPaletteOpen((v) => !v);
-      } else if (key === "e") {
-        e.preventDefault();
-        setMode(activeMode === "source" ? "page" : "source");
       } else if (key === "d") {
         e.preventDefault();
         openDailyNote();
@@ -77,7 +78,7 @@ export function App() {
     };
     window.addEventListener("keydown", onKeyDown);
     return () => window.removeEventListener("keydown", onKeyDown);
-  }, [activeMode, setMode, openDailyNote]);
+  }, [openDailyNote]);
 
   return (
     <div className="app-shell">
@@ -93,7 +94,6 @@ export function App() {
 
         <main className="main-stage">
           {activeMode === "page" && <PageEditor />}
-          {activeMode === "source" && <SourceEditor />}
           {activeMode === "canvas" && <InfiniteCanvas />}
           {activeMode === "collections" && <CollectionsView />}
           {activeMode === "graph" && <GraphView />}

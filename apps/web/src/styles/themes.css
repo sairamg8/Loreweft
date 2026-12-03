@@ -858,3 +858,15 @@ select option {
     display: none;
   }
 }
+
+/* Callout Kind Variants (P4) */
+.affine-callout[data-callout="info"],
+.affine-callout[data-callout="note"] {
+  border-left-color: var(--status-info);
+}
+.affine-callout[data-callout="warning"] {
+  border-left-color: var(--status-warn);
+}
+.affine-callout[data-callout="danger"] {
+  border-left-color: #c85d6b;
+}

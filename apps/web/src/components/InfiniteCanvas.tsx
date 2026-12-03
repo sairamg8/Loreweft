@@ -1,98 +1,856 @@
-import { useRef, useState } from "react";
-import { Download, FilePlus2, Link2, Minus, Plus, RotateCcw, X } from "lucide-react";
+import { useCallback, useEffect, useMemo, useRef, useState } from "react";
+import {
+  ChevronDown,
+  ChevronLeft,
+  ChevronRight,
+  ChevronUp,
+  Link2,
+  Lock,
+  Plus,
+  RotateCw,
+  X,
+} from "lucide-react";
 import { sanitizeFilename } from "../lib/markdown";
 import { useVaultStore } from "../store/useVaultStore";
+import type {
+  CanvasEdge,
+  CanvasNode,
+  ConnectorMarker,
+  ConnectorRouting,
+  RenderStyle,
+  ShapeKind,
+} from "../types/vault";
+import {
+  applyAlignment,
+  computeBounds,
+  computeConnectorPath,
+  computeSnap,
+  normalizeRect,
+  pointNearNode,
+  rectsIntersect,
+  type AlignMode,
+  type Rect,
+  type SnapGuide,
+} from "./canvas/canvasGeometry";
+import { CanvasSelectionBar } from "./canvas/CanvasSelectionBar";
+import { CanvasShapeSvg, FreehandStrokeSvg } from "./canvas/CanvasShapeSvg";
+import { CanvasToolDock, type CanvasTool } from "./canvas/CanvasToolDock";
+
+const SHAPE_CYCLE: ShapeKind[] = ["rect", "roundedRect", "ellipse", "diamond", "triangle"];
+const ROUTING_CYCLE: ConnectorRouting[] = ["curve", "elbowed", "straight"];
+
+type ResizeDir = "nw" | "n" | "ne" | "e" | "se" | "s" | "sw" | "w";
+
+function markerId(kind: ConnectorMarker | undefined, suffix: string): string | undefined {
+  if (!kind || kind === "none") return undefined;
+  return `url(#lw-marker-${kind}-${suffix})`;
+}
 
 export function InfiniteCanvas() {
   const {
     notes,
     canvasNodes,
     canvasEdges,
-    moveCanvasNode,
+    canvasBoards,
+    activeCanvasBoardId,
+    canvasHistoryPast,
+    canvasHistoryFuture,
     addStickyNode,
     addNoteCard,
+    addCanvasNode,
+    updateCanvasNodes,
+    updateCanvasEdges,
+    pushCanvasHistory,
+    undoCanvas,
+    redoCanvas,
     updateStickyNode,
     updateStickyTitle,
-    deleteCanvasNode,
+    deleteCanvasSelection,
+    duplicateCanvasNodes,
+    promoteStickyToNote,
     addCanvasEdge,
+    createCanvasBoard,
+    switchCanvasBoard,
+    deleteCanvasBoard,
+    updateNote,
     setActiveNote,
-    markDirty,
   } = useVaultStore();
 
-  const [pan, setPan] = useState({ x: 32, y: 32 });
-  const [zoom, setZoom] = useState(1);
-  const [notePickerOpen, setNotePickerOpen] = useState(false);
-  const [linkFromId, setLinkFromId] = useState<string | null>(null);
   const viewportRef = useRef<HTMLDivElement>(null);
+  const [pan, setPan] = useState({ x: 48, y: 48 });
+  const [zoom, setZoom] = useState(1);
 
+  const [tool, setTool] = useState<CanvasTool>("select");
+  const [spacePanning, setSpacePanning] = useState(false);
+  const [shapeKind, setShapeKind] = useState<ShapeKind>("roundedRect");
+  const [renderStyle, setRenderStyle] = useState<RenderStyle>("general");
+  const [connectorRouting, setConnectorRouting] = useState<ConnectorRouting>("curve");
+  const [penColor, setPenColor] = useState("#4aa38b");
+  const [penWidth, setPenWidth] = useState(5);
+
+  const [selectedNodeIds, setSelectedNodeIds] = useState<string[]>([]);
+  const [selectedEdgeId, setSelectedEdgeId] = useState<string | null>(null);
+  const [editingNodeId, setEditingNodeId] = useState<string | null>(null);
+  const [connectFromId, setConnectFromId] = useState<string | null>(null);
+
+  const [marquee, setMarquee] = useState<Rect | null>(null);
+  const [draftBox, setDraftBox] = useState<Rect | null>(null);
+  const [draftStroke, setDraftStroke] = useState<Array<[number, number, number?]>>([]);
+  const [snapGuides, setSnapGuides] = useState<SnapGuide[]>([]);
+  const [presentSlideIdx, setPresentSlideIdx] = useState<number | null>(null);
+
+  const selectedSet = useMemo(() => new Set(selectedNodeIds), [selectedNodeIds]);
+  const selectedNodes = useMemo(
+    () => canvasNodes.filter((n) => selectedSet.has(n.id)),
+    [canvasNodes, selectedSet]
+  );
+  const selectedEdge = useMemo(
+    () => canvasEdges.find((e) => e.id === selectedEdgeId) ?? null,
+    [canvasEdges, selectedEdgeId]
+  );
+  const frames = useMemo(
+    () =>
+      canvasNodes
+        .filter((n) => n.type === "frame")
+        .sort((a, b) => (a.presentationOrder ?? 0) - (b.presentationOrder ?? 0) || a.x - b.x),
+    [canvasNodes]
+  );
+
+  const sortedNodes = useMemo(
+    () =>
+      [...canvasNodes].sort((a, b) => {
+        const za = a.type === "frame" ? (a.zIndex ?? -100) : (a.zIndex ?? 0);
+        const zb = b.type === "frame" ? (b.zIndex ?? -100) : (b.zIndex ?? 0);
+        return za - zb;
+      }),
+    [canvasNodes]
+  );
+
+  const screenToWorld = useCallback(
+    (clientX: number, clientY: number) => {
+      const rect = viewportRef.current?.getBoundingClientRect();
+      if (!rect) return { x: 0, y: 0 };
+      return {
+        x: (clientX - rect.left - pan.x) / zoom,
+        y: (clientY - rect.top - pan.y) / zoom,
+      };
+    },
+    [pan, zoom]
+  );
+
+  const fitNodesInView = useCallback((targetNodes: CanvasNode[], pad = 72) => {
+    const vp = viewportRef.current?.getBoundingClientRect();
+    const bounds = computeBounds(targetNodes);
+    if (!vp || !bounds) return;
+    const scaleX = (vp.width - pad * 2) / Math.max(bounds.w, 80);
+    const scaleY = (vp.height - pad * 2) / Math.max(bounds.h, 80);
+    const nextZoom = Math.max(0.25, Math.min(1.6, Number(Math.min(scaleX, scaleY).toFixed(2))));
+    setZoom(nextZoom);
+    setPan({
+      x: Math.round(vp.width / 2 - (bounds.x + bounds.w / 2) * nextZoom),
+      y: Math.round(vp.height / 2 - (bounds.y + bounds.h / 2) * nextZoom),
+    });
+  }, []);
+
+  const zoomAtPoint = useCallback(
+    (nextZoomRaw: number, clientX?: number, clientY?: number) => {
+      const vp = viewportRef.current?.getBoundingClientRect();
+      const nextZoom = Math.max(0.2, Math.min(3.0, Number(nextZoomRaw.toFixed(2))));
+      if (!vp) {
+        setZoom(nextZoom);
+        return;
+      }
+      const cx = clientX ?? vp.left + vp.width / 2;
+      const cy = clientY ?? vp.top + vp.height / 2;
+      const wx = (cx - vp.left - pan.x) / zoom;
+      const wy = (cy - vp.top - pan.y) / zoom;
+      setZoom(nextZoom);
+      setPan({
+        x: cx - vp.left - wx * nextZoom,
+        y: cy - vp.top - wy * nextZoom,
+      });
+    },
+    [pan, zoom]
+  );
+
+  const viewportCenterWorld = useCallback(() => {
+    const vp = viewportRef.current?.getBoundingClientRect();
+    if (!vp) return { x: 240, y: 200 };
+    return {
+      x: Math.round((vp.width / 2 - pan.x) / zoom),
+      y: Math.round((vp.height / 2 - pan.y) / zoom),
+    };
+  }, [pan, zoom]);
+
+  // Spawn connected sibling (Quick Flow '+' or Mindmap Tab/Enter)
+  const spawnConnectedNode = useCallback(
+    (source: CanvasNode, dir: "right" | "bottom" | "left" | "top") => {
+      const gap = 86;
+      const w = source.type === "shape" ? source.w : 220;
+      const h = source.type === "shape" ? source.h : 96;
+      const x =
+        dir === "right"
+          ? source.x + source.w + gap
+          : dir === "left"
+          ? source.x - w - gap
+          : source.x;
+      const y =
+        dir === "bottom"
+          ? source.y + source.h + gap
+          : dir === "top"
+          ? source.y - h - gap
+          : source.y;
+
+      const newId = addCanvasNode({
+        type: "shape",
+        shapeKind: source.shapeKind ?? "roundedRect",
+        renderStyle: source.renderStyle ?? renderStyle,
+        fillColor: source.fillColor ?? "var(--bg-surface)",
+        strokeColor: source.strokeColor ?? "var(--accent)",
+        strokeWidth: 2,
+        text: "New Node",
+        x,
+        y,
+        w,
+        h,
+      });
+      addCanvasEdge(source.id, newId, "", { routing: connectorRouting, endMarker: "arrow" });
+      setSelectedNodeIds([newId]);
+      setSelectedEdgeId(null);
+      setEditingNodeId(newId);
+    },
+    [addCanvasNode, addCanvasEdge, connectorRouting, renderStyle]
+  );
+
+  const spawnMindmap = useCallback(() => {
+    const c = viewportCenterWorld();
+    const rootId = addCanvasNode({
+      type: "shape",
+      shapeKind: "roundedRect",
+      renderStyle,
+      fillColor: "#2f8f7b28",
+      strokeColor: "#2f8f7b",
+      strokeWidth: 2.5,
+      text: "Central Topic",
+      x: c.x - 180,
+      y: c.y - 40,
+      w: 190,
+      h: 72,
+    });
+    const branches = ["Core Idea", "Key Details", "Next Steps"];
+    branches.forEach((label, i) => {
+      const bid = addCanvasNode({
+        type: "shape",
+        shapeKind: "roundedRect",
+        renderStyle,
+        fillColor: "var(--bg-surface)",
+        strokeColor: "#4d8bc4",
+        strokeWidth: 2,
+        text: label,
+        x: c.x + 100,
+        y: c.y - 120 + i * 95,
+        w: 175,
+        h: 62,
+      });
+      addCanvasEdge(rootId, bid, "", { routing: "curve", endMarker: "none" });
+    });
+    setSelectedNodeIds([rootId]);
+  }, [viewportCenterWorld, addCanvasNode, addCanvasEdge, renderStyle]);
+
+  // Presentation mode jump
+  useEffect(() => {
+    if (presentSlideIdx === null) return;
+    const frame = frames[presentSlideIdx];
+    if (frame) {
+      fitNodesInView([frame], 36);
+    } else {
+      setPresentSlideIdx(null);
+    }
+  }, [presentSlideIdx, frames, fitNodesInView]);
+
+  // Keyboard shortcuts (S1–S25)
+  useEffect(() => {
+    const isTypingTarget = (el: EventTarget | null) => {
+      if (!(el instanceof HTMLElement)) return false;
+      const tag = el.tagName;
+      return tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT" || el.isContentEditable;
+    };
+
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (isTypingTarget(e.target)) {
+        if (e.key === "Escape") {
+          setEditingNodeId(null);
+          (e.target as HTMLElement).blur();
+        }
+        return;
+      }
+
+      if (presentSlideIdx !== null) {
+        if (e.key === "Escape") {
+          setPresentSlideIdx(null);
+          return;
+        }
+        if (e.key === "ArrowRight" || e.key === " ") {
+          e.preventDefault();
+          setPresentSlideIdx((i) => (i === null ? null : Math.min(frames.length - 1, i + 1)));
+          return;
+        }
+        if (e.key === "ArrowLeft") {
+          e.preventDefault();
+          setPresentSlideIdx((i) => (i === null ? null : Math.max(0, i - 1)));
+          return;
+        }
+      }
+
+      if (e.code === "Space" && !e.repeat) {
+        e.preventDefault();
+        setSpacePanning(true);
+        return;
+      }
+
+      const mod = e.metaKey || e.ctrlKey;
+      const k = e.key.toLowerCase();
+
+      if (mod && k === "z") {
+        e.preventDefault();
+        if (e.shiftKey) redoCanvas();
+        else undoCanvas();
+        return;
+      }
+      if (mod && k === "a") {
+        e.preventDefault();
+        setSelectedNodeIds(canvasNodes.map((n) => n.id));
+        setSelectedEdgeId(null);
+        return;
+      }
+      if (mod && k === "d" && selectedNodeIds.length > 0) {
+        e.preventDefault();
+        const created = duplicateCanvasNodes(selectedNodeIds);
+        setSelectedNodeIds(created);
+        return;
+      }
+      if (mod && k === "g" && selectedNodeIds.length >= 2) {
+        e.preventDefault();
+        const gid = e.shiftKey ? undefined : `GRP_${Date.now()}`;
+        updateCanvasNodes(
+          (nodes) => nodes.map((n) => (selectedSet.has(n.id) ? { ...n, groupId: gid } : n)),
+          true
+        );
+        return;
+      }
+      if (mod && (e.key === "=" || e.key === "+")) {
+        e.preventDefault();
+        zoomAtPoint(zoom + 0.15);
+        return;
+      }
+      if (mod && e.key === "-") {
+        e.preventDefault();
+        zoomAtPoint(zoom - 0.15);
+        return;
+      }
+      if (e.altKey && e.key === "0") {
+        e.preventDefault();
+        zoomAtPoint(1);
+        return;
+      }
+      if (e.altKey && e.key === "1") {
+        e.preventDefault();
+        fitNodesInView(canvasNodes);
+        return;
+      }
+      if (e.altKey && e.key === "2" && selectedNodes.length > 0) {
+        e.preventDefault();
+        fitNodesInView(selectedNodes);
+        return;
+      }
+
+      if (e.key === "Escape") {
+        setSelectedNodeIds([]);
+        setSelectedEdgeId(null);
+        setConnectFromId(null);
+        setEditingNodeId(null);
+        setTool("select");
+        return;
+      }
+
+      if ((e.key === "Backspace" || e.key === "Delete") && (selectedNodeIds.length > 0 || selectedEdgeId)) {
+        e.preventDefault();
+        deleteCanvasSelection(selectedNodeIds, selectedEdgeId ? [selectedEdgeId] : []);
+        setSelectedNodeIds([]);
+        setSelectedEdgeId(null);
+        return;
+      }
+
+      // Mindmap Tab = child right, Enter = edit text or sibling below
+      if (e.key === "Tab" && selectedNodes.length === 1) {
+        e.preventDefault();
+        spawnConnectedNode(selectedNodes[0], "right");
+        return;
+      }
+      if (e.key === "Enter" && selectedNodes.length === 1) {
+        e.preventDefault();
+        const target = selectedNodes[0];
+        if (target.type === "shape" || target.type === "text" || target.type === "frame") {
+          setEditingNodeId(target.id);
+        }
+        return;
+      }
+
+      // Arrow key nudging
+      if (["ArrowUp", "ArrowDown", "ArrowLeft", "ArrowRight"].includes(e.key) && selectedNodeIds.length > 0) {
+        e.preventDefault();
+        const step = e.shiftKey ? 10 : 1;
+        const dx = e.key === "ArrowLeft" ? -step : e.key === "ArrowRight" ? step : 0;
+        const dy = e.key === "ArrowUp" ? -step : e.key === "ArrowDown" ? step : 0;
+        updateCanvasNodes(
+          (nodes) =>
+            nodes.map((n) => (selectedSet.has(n.id) && !n.locked ? { ...n, x: n.x + dx, y: n.y + dy } : n)),
+          true
+        );
+        return;
+      }
+
+      if (mod || e.altKey) return;
+
+      if (k === "v") setTool("select");
+      else if (k === "h") setTool("pan");
+      else if (k === "s") {
+        if (tool === "shape") {
+          setShapeKind((cur) => SHAPE_CYCLE[(SHAPE_CYCLE.indexOf(cur) + 1) % SHAPE_CYCLE.length]);
+        } else {
+          setTool("shape");
+        }
+      } else if (k === "c") {
+        if (tool === "connector") {
+          setConnectorRouting((cur) => ROUTING_CYCLE[(ROUTING_CYCLE.indexOf(cur) + 1) % ROUTING_CYCLE.length]);
+        } else {
+          setTool("connector");
+        }
+      } else if (k === "p") {
+        setTool(e.shiftKey ? "highlighter" : "pen");
+      } else if (k === "e") setTool("eraser");
+      else if (k === "t") setTool("text");
+      else if (k === "f") setTool("frame");
+      else if (k === "n") {
+        const c = viewportCenterWorld();
+        const id = addStickyNode({ x: c.x - 130, y: c.y - 70 });
+        setSelectedNodeIds([id]);
+      }
+    };
+
+    const onKeyUp = (e: KeyboardEvent) => {
+      if (e.code === "Space") setSpacePanning(false);
+    };
+
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("keyup", onKeyUp);
+    return () => {
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("keyup", onKeyUp);
+    };
+  }, [
+    tool,
+    zoom,
+    canvasNodes,
+    selectedNodeIds,
+    selectedNodes,
+    selectedEdgeId,
+    selectedSet,
+    presentSlideIdx,
+    frames.length,
+    undoCanvas,
+    redoCanvas,
+    duplicateCanvasNodes,
+    updateCanvasNodes,
+    deleteCanvasSelection,
+    zoomAtPoint,
+    fitNodesInView,
+    spawnConnectedNode,
+    viewportCenterWorld,
+    addStickyNode,
+  ]);
+
+  // Zoom-to-cursor wheel handler
   const onViewportWheel = (e: React.WheelEvent<HTMLDivElement>) => {
     if (e.ctrlKey || e.metaKey) {
       e.preventDefault();
-      const delta = e.deltaY < 0 ? 0.08 : -0.08;
-      setZoom((z) => Math.max(0.4, Math.min(2.0, Number((z + delta).toFixed(2)))));
+      const factor = e.deltaY < 0 ? 1.09 : 0.92;
+      zoomAtPoint(zoom * factor, e.clientX, e.clientY);
     } else {
       setPan((p) => ({ x: p.x - e.deltaX, y: p.y - e.deltaY }));
     }
   };
 
+  // Viewport background pointer interaction (Pan, Marquee, Shape/Frame draw, Text, Pen/Highlighter, Eraser)
   const onViewportPointerDown = (e: React.PointerEvent<HTMLDivElement>) => {
-    if ((e.target as HTMLElement).closest(".canvas-card") || (e.target as HTMLElement).closest(".canvas-toolbar")) {
+    if ((e.target as HTMLElement).closest(".canvas-toolbar")) return;
+    if ((e.target as HTMLElement).closest(".canvas-element") && tool === "select" && !spacePanning) return;
+    if ((e.target as HTMLElement).closest(".canvas-edge-hit") && tool === "select") return;
+
+    setEditingNodeId(null);
+
+    const activeTool: CanvasTool = spacePanning || e.button === 1 ? "pan" : tool;
+
+    // 1. Hand / Pan
+    if (activeTool === "pan") {
+      const startX = e.clientX;
+      const startY = e.clientY;
+      const orig = { ...pan };
+      const onMove = (ev: PointerEvent) => {
+        setPan({ x: orig.x + (ev.clientX - startX), y: orig.y + (ev.clientY - startY) });
+      };
+      const up = () => {
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", up);
+      };
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", up);
       return;
     }
-    setNotePickerOpen(false);
-    setLinkFromId(null);
-    const startX = e.clientX;
-    const startY = e.clientY;
-    const origX = pan.x;
-    const origY = pan.y;
 
+    const startWorld = screenToWorld(e.clientX, e.clientY);
+
+    // 2. Standalone Text
+    if (activeTool === "text") {
+      const id = addCanvasNode({
+        type: "text",
+        text: "Type text…",
+        fontSize: 18,
+        x: Math.round(startWorld.x),
+        y: Math.round(startWorld.y - 14),
+        w: 220,
+        h: 44,
+      });
+      setSelectedNodeIds([id]);
+      setEditingNodeId(id);
+      setTool("select");
+      return;
+    }
+
+    // 3. Freehand Pen / Highlighter
+    if (activeTool === "pen" || activeTool === "highlighter") {
+      const isHi = activeTool === "highlighter";
+      const pts: Array<[number, number, number?]> = [[startWorld.x, startWorld.y, e.pressure || 0.5]];
+      setDraftStroke([...pts]);
+      const onMove = (ev: PointerEvent) => {
+        const w = screenToWorld(ev.clientX, ev.clientY);
+        pts.push([w.x, w.y, ev.pressure || 0.5]);
+        setDraftStroke([...pts]);
+      };
+      const up = () => {
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", up);
+        setDraftStroke([]);
+        if (pts.length >= 2) {
+          let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
+          for (const [px, py] of pts) {
+            minX = Math.min(minX, px);
+            minY = Math.min(minY, py);
+            maxX = Math.max(maxX, px);
+            maxY = Math.max(maxY, py);
+          }
+          const relPts: Array<[number, number, number?]> = pts.map(([px, py, pr]) => [px - minX, py - minY, pr]);
+          addCanvasNode({
+            type: "stroke",
+            strokeKind: isHi ? "highlighter" : "pen",
+            strokeColor: isHi ? "#eab308" : penColor,
+            strokeWidth: isHi ? 22 : penWidth,
+            points: relPts,
+            x: Math.round(minX),
+            y: Math.round(minY),
+            w: Math.max(12, Math.round(maxX - minX)),
+            h: Math.max(12, Math.round(maxY - minY)),
+          });
+        }
+      };
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", up);
+      return;
+    }
+
+    // 4. Object Eraser
+    if (activeTool === "eraser") {
+      const doomed = new Set<string>();
+      const checkHit = (clientX: number, clientY: number) => {
+        const w = screenToWorld(clientX, clientY);
+        for (const n of canvasNodes) {
+          if (!n.locked && pointNearNode(w.x, w.y, n, 6)) {
+            doomed.add(n.id);
+          }
+        }
+      };
+      checkHit(e.clientX, e.clientY);
+      const onMove = (ev: PointerEvent) => checkHit(ev.clientX, ev.clientY);
+      const up = () => {
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", up);
+        if (doomed.size > 0) {
+          deleteCanvasSelection(Array.from(doomed));
+        }
+      };
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", up);
+      return;
+    }
+
+    // 5. Drag-to-Create Shape or Frame
+    if (activeTool === "shape" || activeTool === "frame") {
+      let currentRect: Rect = { x: startWorld.x, y: startWorld.y, w: 1, h: 1 };
+      setDraftBox(currentRect);
+      const onMove = (ev: PointerEvent) => {
+        const cur = screenToWorld(ev.clientX, ev.clientY);
+        currentRect = normalizeRect(startWorld.x, startWorld.y, cur.x, cur.y);
+        setDraftBox(currentRect);
+      };
+      const up = () => {
+        window.removeEventListener("pointermove", onMove);
+        window.removeEventListener("pointerup", up);
+        setDraftBox(null);
+        const w = currentRect.w < 24 ? (activeTool === "frame" ? 640 : 180) : Math.round(currentRect.w);
+        const h = currentRect.h < 24 ? (activeTool === "frame" ? 400 : 96) : Math.round(currentRect.h);
+        const id =
+          activeTool === "frame"
+            ? addCanvasNode({
+                type: "frame",
+                title: `Frame ${frames.length + 1}`,
+                presentationOrder: frames.length,
+                fillColor: "transparent",
+                x: Math.round(currentRect.x),
+                y: Math.round(currentRect.y),
+                w,
+                h,
+              })
+            : addCanvasNode({
+                type: "shape",
+                shapeKind,
+                renderStyle,
+                fillColor: "var(--bg-surface)",
+                strokeColor: "var(--accent)",
+                strokeWidth: 2,
+                strokeStyle: "solid",
+                text: "",
+                x: Math.round(currentRect.x),
+                y: Math.round(currentRect.y),
+                w,
+                h,
+              });
+        setSelectedNodeIds([id]);
+        setTool("select");
+      };
+      window.addEventListener("pointermove", onMove);
+      window.addEventListener("pointerup", up);
+      return;
+    }
+
+    // 6. Default Select Tool: Marquee Rubber-Band Multi-Select
+    setSelectedEdgeId(null);
+    setConnectFromId(null);
+    if (!e.shiftKey) setSelectedNodeIds([]);
+
+    let box: Rect = { x: startWorld.x, y: startWorld.y, w: 0, h: 0 };
     const onMove = (ev: PointerEvent) => {
-      setPan({ x: origX + (ev.clientX - startX), y: origY + (ev.clientY - startY) });
+      const cur = screenToWorld(ev.clientX, ev.clientY);
+      box = normalizeRect(startWorld.x, startWorld.y, cur.x, cur.y);
+      setMarquee(box);
+      const hits = canvasNodes
+        .filter((n) => rectsIntersect(box, { x: n.x, y: n.y, w: n.w, h: n.h }))
+        .map((n) => n.id);
+      setSelectedNodeIds(hits);
     };
-    const cleanup = () => {
+    const up = () => {
       window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", cleanup);
-      window.removeEventListener("pointercancel", cleanup);
+      window.removeEventListener("pointerup", up);
+      setMarquee(null);
     };
     window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", cleanup);
-    window.addEventListener("pointercancel", cleanup);
+    window.addEventListener("pointerup", up);
   };
 
-  const startCardDrag = (e: React.PointerEvent, nodeId: string, origX: number, origY: number) => {
-    if ((e.target as HTMLElement).closest("button") || (e.target as HTMLElement).tagName === "INPUT") return;
+  // Element selection & group-aware drag with live Snap Guides
+  const onNodePointerDown = (e: React.PointerEvent, node: CanvasNode) => {
+    if (spacePanning || tool === "pan" || tool === "pen" || tool === "highlighter" || tool === "eraser") return;
+    if ((e.target as HTMLElement).closest("button") || (e.target as HTMLElement).tagName === "INPUT" || (e.target as HTMLElement).tagName === "TEXTAREA") {
+      return;
+    }
     e.stopPropagation();
 
-    if (linkFromId) {
-      if (linkFromId !== nodeId) {
-        addCanvasEdge(linkFromId, nodeId, "relates");
+    // Connector mode click-to-connect
+    if (tool === "connector" || connectFromId) {
+      if (!connectFromId) {
+        setConnectFromId(node.id);
+      } else {
+        if (connectFromId !== node.id) {
+          const eid = addCanvasEdge(connectFromId, node.id, "", {
+            routing: connectorRouting,
+            endMarker: "arrow",
+          });
+          if (eid) setSelectedEdgeId(eid);
+        }
+        setConnectFromId(null);
+        setTool("select");
       }
-      setLinkFromId(null);
       return;
+    }
+
+    setSelectedEdgeId(null);
+
+    // Group-aware selection
+    const groupMembers = node.groupId
+      ? canvasNodes.filter((n) => n.groupId === node.groupId).map((n) => n.id)
+      : [node.id];
+
+    let nextSel: string[];
+    if (e.shiftKey) {
+      const already = selectedSet.has(node.id);
+      nextSel = already
+        ? selectedNodeIds.filter((id) => !groupMembers.includes(id))
+        : Array.from(new Set([...selectedNodeIds, ...groupMembers]));
+    } else if (selectedSet.has(node.id)) {
+      nextSel = selectedNodeIds;
+    } else {
+      nextSel = groupMembers;
+    }
+    setSelectedNodeIds(nextSel);
+
+    if (node.locked) return;
+
+    const dragIds = new Set(nextSel);
+    // If dragging a frame, automatically carry elements fully inside it
+    if (node.type === "frame") {
+      for (const other of canvasNodes) {
+        if (
+          other.id !== node.id &&
+          other.x >= node.x &&
+          other.y >= node.y &&
+          other.x + other.w <= node.x + node.w &&
+          other.y + other.h <= node.y + node.h
+        ) {
+          dragIds.add(other.id);
+        }
+      }
     }
 
     const startX = e.clientX;
     const startY = e.clientY;
+    const origPos = new Map(
+      canvasNodes.filter((n) => dragIds.has(n.id)).map((n) => [n.id, { x: n.x, y: n.y }])
+    );
+    const others = canvasNodes.filter((n) => !dragIds.has(n.id));
+    let moved = false;
 
     const onMove = (ev: PointerEvent) => {
-      moveCanvasNode(
-        nodeId,
-        Math.round(origX + (ev.clientX - startX) / zoom),
-        Math.round(origY + (ev.clientY - startY) / zoom)
+      const rawDx = (ev.clientX - startX) / zoom;
+      const rawDy = (ev.clientY - startY) / zoom;
+      if (!moved && Math.hypot(rawDx, rawDy) < 2) return;
+      if (!moved) {
+        moved = true;
+        pushCanvasHistory();
+      }
+
+      const primaryOrig = origPos.get(node.id);
+      let snapDx = 0;
+      let snapDy = 0;
+      if (primaryOrig && !ev.altKey) {
+        const snap = computeSnap(
+          { x: primaryOrig.x + rawDx, y: primaryOrig.y + rawDy, w: node.w, h: node.h },
+          others
+        );
+        snapDx = snap.dx;
+        snapDy = snap.dy;
+        setSnapGuides(snap.guides);
+      } else {
+        setSnapGuides([]);
+      }
+
+      updateCanvasNodes((nodes) =>
+        nodes.map((n) => {
+          const o = origPos.get(n.id);
+          if (!o || n.locked) return n;
+          return {
+            ...n,
+            x: Math.round(o.x + rawDx + snapDx),
+            y: Math.round(o.y + rawDy + snapDy),
+          };
+        })
       );
     };
-    const cleanup = () => {
+
+    const up = () => {
       window.removeEventListener("pointermove", onMove);
-      window.removeEventListener("pointerup", cleanup);
-      window.removeEventListener("pointercancel", cleanup);
-      markDirty();
+      window.removeEventListener("pointerup", up);
+      setSnapGuides([]);
     };
     window.addEventListener("pointermove", onMove);
-    window.addEventListener("pointerup", cleanup);
-    window.addEventListener("pointercancel", cleanup);
+    window.addEventListener("pointerup", up);
   };
 
+  // 8-Point Resize Handle drag
+  const startResize = (e: React.PointerEvent, node: CanvasNode, dir: ResizeDir) => {
+    e.stopPropagation();
+    if (node.locked) return;
+    pushCanvasHistory();
+    const startX = e.clientX;
+    const startY = e.clientY;
+    const orig = { x: node.x, y: node.y, w: node.w, h: node.h };
+    const ratio = orig.w / Math.max(1, orig.h);
+
+    const onMove = (ev: PointerEvent) => {
+      const dx = (ev.clientX - startX) / zoom;
+      const dy = (ev.clientY - startY) / zoom;
+      let { x, y, w, h } = orig;
+      if (dir.includes("e")) w = Math.max(60, orig.w + dx);
+      if (dir.includes("s")) h = Math.max(40, orig.h + dy);
+      if (dir.includes("w")) {
+        const nextW = Math.max(60, orig.w - dx);
+        x = orig.x + (orig.w - nextW);
+        w = nextW;
+      }
+      if (dir.includes("n")) {
+        const nextH = Math.max(40, orig.h - dy);
+        y = orig.y + (orig.h - nextH);
+        h = nextH;
+      }
+      if (ev.shiftKey && (dir === "nw" || dir === "ne" || dir === "se" || dir === "sw")) {
+        h = Math.max(40, w / ratio);
+      }
+      updateCanvasNodes((nodes) =>
+        nodes.map((n) =>
+          n.id === node.id ? { ...n, x: Math.round(x), y: Math.round(y), w: Math.round(w), h: Math.round(h) } : n
+        )
+      );
+    };
+    const up = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", up);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", up);
+  };
+
+  // Rotation Handle drag
+  const startRotate = (e: React.PointerEvent, node: CanvasNode) => {
+    e.stopPropagation();
+    if (node.locked) return;
+    pushCanvasHistory();
+    const center = { x: node.x + node.w / 2, y: node.y + node.h / 2 };
+    const onMove = (ev: PointerEvent) => {
+      const w = screenToWorld(ev.clientX, ev.clientY);
+      let deg = (Math.atan2(w.y - center.y, w.x - center.x) * 180) / Math.PI + 90;
+      if (ev.shiftKey) deg = Math.round(deg / 15) * 15;
+      else deg = Math.round(deg);
+      updateCanvasNodes((nodes) => nodes.map((n) => (n.id === node.id ? { ...n, rotation: deg } : n)));
+    };
+    const up = () => {
+      window.removeEventListener("pointermove", onMove);
+      window.removeEventListener("pointerup", up);
+    };
+    window.addEventListener("pointermove", onMove);
+    window.addEventListener("pointerup", up);
+  };
+
+  // Export JSON Canvas 1.0
   const exportJsonCanvas = () => {
+    const activeBoard = canvasBoards.find((b) => b.id === activeCanvasBoardId);
     const jsonCanvas = {
       nodes: canvasNodes.map((n) =>
         n.type === "note"
@@ -106,18 +864,124 @@ export function InfiniteCanvas() {
               width: n.w,
               height: n.h,
             }
-          : { id: n.id, type: "text", text: n.text ?? "", x: n.x, y: n.y, width: n.w, height: n.h }
+          : n.type === "frame"
+          ? { id: n.id, type: "group", label: n.title ?? "Frame", x: n.x, y: n.y, width: n.w, height: n.h }
+          : {
+              id: n.id,
+              type: "text",
+              text: n.text ?? n.title ?? "",
+              loreweftType: n.type,
+              shapeKind: n.shapeKind,
+              x: n.x,
+              y: n.y,
+              width: n.w,
+              height: n.h,
+            }
       ),
-      edges: canvasEdges.map((e) => ({ id: e.id, fromNode: e.from, toNode: e.to, label: e.label })),
+      edges: canvasEdges.map((e) => ({
+        id: e.id,
+        fromNode: e.from,
+        toNode: e.to,
+        label: e.label,
+        routing: e.routing,
+      })),
     };
     const blob = new Blob([JSON.stringify(jsonCanvas, null, 2)], { type: "application/json" });
     const url = URL.createObjectURL(blob);
     const a = document.createElement("a");
     a.href = url;
-    a.download = "Architecture.canvas";
+    a.download = `${sanitizeFilename(activeBoard?.name ?? "Loreweft")}.canvas`;
     a.click();
     URL.revokeObjectURL(url);
   };
+
+  // Build clean vector SVG string for both SVG and PNG exports
+  const buildCanvasSvgString = () => {
+    const bounds = computeBounds(canvasNodes) ?? { x: 0, y: 0, w: 800, h: 600 };
+    const pad = 40;
+    const vx = bounds.x - pad;
+    const vy = bounds.y - pad;
+    const vw = bounds.w + pad * 2;
+    const vh = bounds.h + pad * 2;
+    const escapeXml = (s: string) =>
+      s.replace(/&/g, "&amp;").replace(/</g, "&lt;").replace(/>/g, "&gt;").replace(/"/g, "&quot;");
+
+    const edgeSvg = canvasEdges
+      .map((edge) => {
+        const a = canvasNodes.find((n) => n.id === edge.from);
+        const b = canvasNodes.find((n) => n.id === edge.to);
+        if (!a || !b) return "";
+        const { d, labelPos } = computeConnectorPath(a, b, edge);
+        return `<path d="${d}" fill="none" stroke="#64748b" stroke-width="2" />${
+          edge.label
+            ? `<text x="${labelPos.x}" y="${labelPos.y - 6}" text-anchor="middle" fill="#64748b" font-size="12" font-family="sans-serif">${escapeXml(edge.label)}</text>`
+            : ""
+        }`;
+      })
+      .join("");
+
+    const nodeSvg = sortedNodes
+      .map((n) => {
+        const title =
+          n.type === "note"
+            ? notes.find((x) => x.id === n.noteId)?.title ?? "Note"
+            : n.title || n.text || "";
+        const fill = n.type === "frame" ? "rgba(128,128,128,0.06)" : "#ffffff";
+        const stroke = n.type === "frame" ? "#94a3b8" : "#2f6f5e";
+        return `<g transform="translate(${n.x},${n.y})">
+          <rect width="${n.w}" height="${n.h}" rx="${n.shapeKind === "rect" ? 0 : 12}" fill="${fill}" stroke="${stroke}" stroke-width="2" />
+          <text x="12" y="24" fill="#1d1c1a" font-size="13" font-weight="600" font-family="sans-serif">${escapeXml(title.slice(0, 48))}</text>
+        </g>`;
+      })
+      .join("");
+
+    return `<svg xmlns="http://www.w3.org/2000/svg" width="${vw}" height="${vh}" viewBox="${vx} ${vy} ${vw} ${vh}">
+      <rect x="${vx}" y="${vy}" width="${vw}" height="${vh}" fill="#faf9f7"/>
+      ${edgeSvg}${nodeSvg}
+    </svg>`;
+  };
+
+  const exportSvg = () => {
+    const svg = buildCanvasSvgString();
+    const blob = new Blob([svg], { type: "image/svg+xml;charset=utf-8" });
+    const url = URL.createObjectURL(blob);
+    const a = document.createElement("a");
+    a.href = url;
+    a.download = "loreweft-canvas.svg";
+    a.click();
+    URL.revokeObjectURL(url);
+  };
+
+  const exportPng = () => {
+    const svg = buildCanvasSvgString();
+    const img = new Image();
+    const svgUrl = `data:image/svg+xml;charset=utf-8,${encodeURIComponent(svg)}`;
+    img.onload = () => {
+      const c = document.createElement("canvas");
+      c.width = Math.min(4096, Math.max(800, img.width * 2));
+      c.height = Math.min(4096, Math.max(600, img.height * 2));
+      const ctx = c.getContext("2d");
+      if (!ctx) return;
+      ctx.scale(c.width / img.width, c.height / img.height);
+      ctx.drawImage(img, 0, 0);
+      const a = document.createElement("a");
+      a.href = c.toDataURL("image/png");
+      a.download = "loreweft-canvas.png";
+      a.click();
+    };
+    img.src = svgUrl;
+  };
+
+  const cursorStyle =
+    spacePanning || tool === "pan"
+      ? "grab"
+      : tool === "pen" || tool === "highlighter" || tool === "shape" || tool === "frame" || tool === "connector"
+      ? "crosshair"
+      : tool === "eraser"
+      ? "not-allowed"
+      : tool === "text"
+      ? "text"
+      : "default";
 
   return (
     <div
@@ -125,125 +989,214 @@ export function InfiniteCanvas() {
       className="canvas-viewport"
       onWheel={onViewportWheel}
       onPointerDown={onViewportPointerDown}
+      style={{ cursor: cursorStyle }}
     >
-      {/* Floating Toolbar */}
-      <div
-        className="canvas-toolbar"
-        style={{
-          position: "absolute",
-          top: 14,
-          left: 14,
-          zIndex: 20,
-          display: "flex",
-          alignItems: "center",
-          flexWrap: "wrap",
-          gap: 6,
-          padding: 6,
-          borderRadius: 11,
-          background: "var(--bg-elevated)",
-          border: "1px solid var(--border-subtle)",
-          boxShadow: "var(--shadow-md)",
-          fontSize: 12,
-          maxWidth: "calc(100% - 28px)",
-        }}
-      >
-        <button
-          onClick={addStickyNode}
+      {/* Tool Dock + Board Switcher + Top-Right Viewport Controls */}
+      {presentSlideIdx === null && (
+        <CanvasToolDock
+          tool={tool}
+          setTool={setTool}
+          shapeKind={shapeKind}
+          setShapeKind={setShapeKind}
+          renderStyle={renderStyle}
+          setRenderStyle={setRenderStyle}
+          connectorRouting={connectorRouting}
+          setConnectorRouting={setConnectorRouting}
+          penColor={penColor}
+          setPenColor={setPenColor}
+          penWidth={penWidth}
+          setPenWidth={setPenWidth}
+          zoom={zoom}
+          onZoomIn={() => zoomAtPoint(zoom + 0.15)}
+          onZoomOut={() => zoomAtPoint(zoom - 0.15)}
+          onZoomReset={() => zoomAtPoint(1)}
+          onFitScreen={() => fitNodesInView(canvasNodes)}
+          canUndo={canvasHistoryPast.length > 0}
+          canRedo={canvasHistoryFuture.length > 0}
+          onUndo={undoCanvas}
+          onRedo={redoCanvas}
+          notes={notes}
+          onAddNoteCard={(noteId) => {
+            const c = viewportCenterWorld();
+            const id = addNoteCard(noteId, { x: c.x - 170, y: c.y - 110 });
+            setSelectedNodeIds([id]);
+          }}
+          onAddSticky={() => {
+            const c = viewportCenterWorld();
+            const id = addStickyNode({ x: c.x - 130, y: c.y - 70 });
+            setSelectedNodeIds([id]);
+          }}
+          onAddFramePreset={(label, w, h) => {
+            const c = viewportCenterWorld();
+            const id = addCanvasNode({
+              type: "frame",
+              title: `${label} #${frames.length + 1}`,
+              presentationOrder: frames.length,
+              x: Math.round(c.x - w / 2),
+              y: Math.round(c.y - h / 2),
+              w,
+              h,
+            });
+            setSelectedNodeIds([id]);
+          }}
+          onAddMindmap={spawnMindmap}
+          frameCount={frames.length}
+          onStartPresentation={() => setPresentSlideIdx(0)}
+          onExportCanvas={exportJsonCanvas}
+          onExportSvg={exportSvg}
+          onExportPng={exportPng}
+          boards={canvasBoards}
+          activeBoardId={activeCanvasBoardId}
+          onSwitchBoard={(id) => {
+            switchCanvasBoard(id);
+            setSelectedNodeIds([]);
+            setSelectedEdgeId(null);
+          }}
+          onCreateBoard={() => createCanvasBoard(`Canvas ${canvasBoards.length + 1}`)}
+          onDeleteBoard={deleteCanvasBoard}
+        />
+      )}
+
+      {/* Selection Context Bar */}
+      {presentSlideIdx === null && (
+        <CanvasSelectionBar
+          selectedNodes={selectedNodes}
+          selectedEdge={selectedEdge}
+          onPatchNodes={(patch) =>
+            updateCanvasNodes(
+              (nodes) => nodes.map((n) => (selectedSet.has(n.id) ? { ...n, ...patch } : n)),
+              true
+            )
+          }
+          onAlign={(mode: AlignMode) =>
+            updateCanvasNodes((nodes) => applyAlignment(nodes, selectedSet, mode), true)
+          }
+          onBringToFront={() => {
+            const maxZ = canvasNodes.reduce((m, n) => Math.max(m, n.zIndex ?? 0), 0);
+            updateCanvasNodes(
+              (nodes) => nodes.map((n) => (selectedSet.has(n.id) ? { ...n, zIndex: maxZ + 1 } : n)),
+              true
+            );
+          }}
+          onSendToBack={() => {
+            const minZ = canvasNodes.reduce((m, n) => Math.min(m, n.zIndex ?? 0), 0);
+            updateCanvasNodes(
+              (nodes) => nodes.map((n) => (selectedSet.has(n.id) ? { ...n, zIndex: minZ - 1 } : n)),
+              true
+            );
+          }}
+          onToggleGroup={() => {
+            const alreadyGrouped =
+              selectedNodes.length >= 2 &&
+              selectedNodes.every((n) => n.groupId && n.groupId === selectedNodes[0].groupId);
+            const gid = alreadyGrouped ? undefined : `GRP_${Date.now()}`;
+            updateCanvasNodes(
+              (nodes) => nodes.map((n) => (selectedSet.has(n.id) ? { ...n, groupId: gid } : n)),
+              true
+            );
+          }}
+          onToggleLock={() => {
+            const nextLocked = !selectedNodes.every((n) => n.locked);
+            updateCanvasNodes(
+              (nodes) => nodes.map((n) => (selectedSet.has(n.id) ? { ...n, locked: nextLocked } : n)),
+              true
+            );
+          }}
+          onDuplicate={() => {
+            const copies = duplicateCanvasNodes(selectedNodeIds);
+            setSelectedNodeIds(copies);
+          }}
+          onDelete={() => {
+            deleteCanvasSelection(selectedNodeIds);
+            setSelectedNodeIds([]);
+          }}
+          onPromoteSticky={promoteStickyToNote}
+          onPatchEdge={(edgeId, patch) =>
+            updateCanvasEdges((edges) => edges.map((e) => (e.id === edgeId ? { ...e, ...patch } : e)), true)
+          }
+          onFlipEdge={(edgeId) =>
+            updateCanvasEdges(
+              (edges) => edges.map((e) => (e.id === edgeId ? { ...e, from: e.to, to: e.from } : e)),
+              true
+            )
+          }
+          onDeleteEdge={(edgeId) => {
+            deleteCanvasSelection([], [edgeId]);
+            setSelectedEdgeId(null);
+          }}
+        />
+      )}
+
+      {/* Presentation Mode Floating Pill */}
+      {presentSlideIdx !== null && (
+        <div
+          className="canvas-toolbar"
           style={{
-            display: "inline-flex",
+            position: "absolute",
+            bottom: 20,
+            left: "50%",
+            transform: "translateX(-50%)",
+            zIndex: 40,
+            display: "flex",
             alignItems: "center",
-            gap: 5,
-            padding: "5px 10px",
-            borderRadius: 7,
-            border: "none",
-            background: "var(--accent)",
-            color: "var(--accent-fg)",
-            fontWeight: 600,
-            cursor: "pointer",
+            gap: 8,
+            padding: "8px 14px",
+            borderRadius: 999,
+            background: "var(--bg-elevated)",
+            border: "1px solid var(--accent)",
+            boxShadow: "var(--shadow-lg)",
+            fontSize: 12.5,
           }}
         >
-          <Plus size={13} /> Sticky
-        </button>
-
-        <div style={{ position: "relative" }}>
           <button
-            className="icon-btn bordered"
-            onClick={() => setNotePickerOpen((v) => !v)}
-            title="Place an existing vault note onto canvas"
+            className="icon-btn"
+            disabled={presentSlideIdx <= 0}
+            onClick={() => setPresentSlideIdx((i) => Math.max(0, (i ?? 0) - 1))}
           >
-            <FilePlus2 size={13} /> Note Card
+            <ChevronLeft size={16} />
           </button>
-          {notePickerOpen && (
-            <div
-              className="affine-floating-menu"
-              style={{
-                position: "absolute",
-                top: 34,
-                left: 0,
-                width: 220,
-                maxHeight: 220,
-                overflowY: "auto",
-                padding: 5,
-                zIndex: 40,
-              }}
-            >
-              {notes.map((n) => (
-                <button
-                  key={n.id}
-                  className="affine-menu-item"
-                  onClick={() => {
-                    addNoteCard(n.id);
-                    setNotePickerOpen(false);
-                  }}
-                >
-                  <span style={{ fontSize: 12, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                    {n.title}
-                  </span>
-                </button>
-              ))}
-            </div>
-          )}
+          <span style={{ fontWeight: 600 }}>
+            {frames[presentSlideIdx]?.title ?? "Slide"} ({presentSlideIdx + 1}/{frames.length})
+          </span>
+          <button
+            className="icon-btn"
+            disabled={presentSlideIdx >= frames.length - 1}
+            onClick={() => setPresentSlideIdx((i) => Math.min(frames.length - 1, (i ?? 0) + 1))}
+          >
+            <ChevronRight size={16} />
+          </button>
+          <button className="icon-btn bordered" onClick={() => setPresentSlideIdx(null)}>
+            Exit (Esc)
+          </button>
         </div>
+      )}
 
-        <button className="icon-btn" onClick={() => { setPan({ x: 32, y: 32 }); setZoom(1); }} title="Reset Viewport">
-          <RotateCcw size={13} />
-        </button>
-        <button className="icon-btn" onClick={() => setZoom((z) => Math.max(0.4, Number((z - 0.1).toFixed(2))))}>
-          <Minus size={13} />
-        </button>
-        <span style={{ fontFamily: "var(--font-mono)", width: 42, textAlign: "center" }}>
-          {Math.round(zoom * 100)}%
-        </span>
-        <button className="icon-btn" onClick={() => setZoom((z) => Math.min(2.0, Number((z + 0.1).toFixed(2))))}>
-          <Plus size={13} />
-        </button>
-        <button className="icon-btn bordered" onClick={exportJsonCanvas} title="Export JSON Canvas 1.0">
-          <Download size={13} /> .canvas
-        </button>
-      </div>
-
-      {linkFromId && (
+      {/* Connector Mode Hint Pill */}
+      {(connectFromId || tool === "connector") && presentSlideIdx === null && (
         <div
           style={{
             position: "absolute",
-            bottom: 16,
+            bottom: 68,
             left: "50%",
             transform: "translateX(-50%)",
             zIndex: 25,
-            padding: "7px 14px",
+            padding: "6px 14px",
             borderRadius: 999,
             background: "var(--accent)",
             color: "var(--accent-fg)",
             fontSize: 12,
             fontWeight: 600,
             boxShadow: "var(--shadow-md)",
+            pointerEvents: "none",
           }}
         >
-          Click another card header to connect edge · Click background to cancel
+          {connectFromId
+            ? "Click destination element to complete connector · Esc to cancel"
+            : `Connector Mode (${connectorRouting}) · Click source element`}
         </div>
       )}
 
-      {/* Transform Stage */}
+      {/* World Transform Stage */}
       <div
         style={{
           position: "absolute",
@@ -252,190 +1205,582 @@ export function InfiniteCanvas() {
           transform: `translate(${pan.x}px, ${pan.y}px) scale(${zoom})`,
         }}
       >
-        {/* SVG Connectors */}
+        {/* Connectors & Snap Guides SVG Layer */}
         <svg
           style={{
             position: "absolute",
             inset: 0,
-            width: 2400,
-            height: 1600,
-            pointerEvents: "none",
+            width: 4000,
+            height: 3000,
             overflow: "visible",
+            pointerEvents: "none",
           }}
         >
-          {canvasEdges.map((edge) => {
+          <defs>
+            {(["default", "selected"] as const).map((variant) => {
+              const color = variant === "selected" ? "var(--accent)" : "var(--border-strong)";
+              return (
+                <g key={variant}>
+                  <marker id={`lw-marker-arrow-${variant}`} markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto">
+                    <path d="M 1 1 L 9 5 L 1 9" fill="none" stroke={color} strokeWidth="1.8" strokeLinecap="round" />
+                  </marker>
+                  <marker id={`lw-marker-triangle-${variant}`} markerWidth="10" markerHeight="10" refX="8" refY="5" orient="auto">
+                    <polygon points="1,1 9,5 1,9" fill={color} />
+                  </marker>
+                  <marker id={`lw-marker-circle-${variant}`} markerWidth="8" markerHeight="8" refX="4" refY="4" orient="auto">
+                    <circle cx="4" cy="4" r="3" fill={color} />
+                  </marker>
+                  <marker id={`lw-marker-diamond-${variant}`} markerWidth="10" markerHeight="10" refX="5" refY="5" orient="auto">
+                    <polygon points="5,1 9,5 5,9 1,5" fill={color} />
+                  </marker>
+                </g>
+              );
+            })}
+          </defs>
+
+          {/* Smart Connectors */}
+          {canvasEdges.map((edge: CanvasEdge) => {
             const a = canvasNodes.find((n) => n.id === edge.from);
             const b = canvasNodes.find((n) => n.id === edge.to);
             if (!a || !b) return null;
-            const x1 = a.x + a.w / 2;
-            const y1 = a.y + a.h / 2;
-            const x2 = b.x + b.w / 2;
-            const y2 = b.y + b.h / 2;
-            const mx = (x1 + x2) / 2;
-            const my = (y1 + y2) / 2;
+            const { d, labelPos } = computeConnectorPath(a, b, edge);
+            const isSel = selectedEdgeId === edge.id;
+            const suffix = isSel ? "selected" : "default";
             return (
               <g key={edge.id}>
+                {/* Wide transparent hit area for clicking connectors */}
                 <path
-                  d={`M ${x1} ${y1} C ${mx} ${y1}, ${mx} ${y2}, ${x2} ${y2}`}
+                  className="canvas-edge-hit"
+                  d={d}
                   fill="none"
-                  stroke="var(--border-strong)"
-                  strokeWidth={2}
+                  stroke="transparent"
+                  strokeWidth={14}
+                  style={{ pointerEvents: "stroke", cursor: "pointer" }}
+                  onPointerDown={(e) => {
+                    e.stopPropagation();
+                    setSelectedNodeIds([]);
+                    setSelectedEdgeId(edge.id);
+                  }}
+                />
+                <path
+                  d={d}
+                  fill="none"
+                  stroke={isSel ? "var(--accent)" : (edge.strokeColor ?? "var(--border-strong)")}
+                  strokeWidth={isSel ? 2.8 : (edge.strokeWidth ?? 2)}
+                  strokeDasharray={edge.strokeStyle === "dashed" ? "7 5" : undefined}
+                  markerStart={markerId(edge.startMarker, suffix)}
+                  markerEnd={markerId(edge.endMarker ?? "arrow", suffix)}
                 />
                 {edge.label && (
-                  <text
-                    x={mx}
-                    y={my - 6}
-                    textAnchor="middle"
-                    fill="var(--text-muted)"
-                    fontSize={12}
-                  >
-                    {edge.label}
-                  </text>
+                  <g transform={`translate(${labelPos.x}, ${labelPos.y})`}>
+                    <rect
+                      x={-(edge.label.length * 3.6 + 8)}
+                      y={-11}
+                      width={edge.label.length * 7.2 + 16}
+                      height={20}
+                      rx={6}
+                      fill="var(--bg-elevated)"
+                      stroke="var(--border-subtle)"
+                    />
+                    <text
+                      textAnchor="middle"
+                      y={3}
+                      fill="var(--text-secondary)"
+                      fontSize={11.5}
+                      fontWeight={500}
+                    >
+                      {edge.label}
+                    </text>
+                  </g>
                 )}
               </g>
             );
           })}
+
+          {/* Smart Alignment Snap Guides */}
+          {snapGuides.map((g, idx) =>
+            g.axis === "x" ? (
+              <line
+                key={idx}
+                x1={g.pos}
+                y1={g.start}
+                x2={g.pos}
+                y2={g.end}
+                stroke="var(--accent)"
+                strokeWidth={1.2}
+                strokeDasharray="4 4"
+              />
+            ) : (
+              <line
+                key={idx}
+                x1={g.start}
+                y1={g.pos}
+                x2={g.end}
+                y2={g.pos}
+                stroke="var(--accent)"
+                strokeWidth={1.2}
+                strokeDasharray="4 4"
+              />
+            )
+          )}
+
+          {/* Live Freehand Draft Stroke */}
+          {draftStroke.length > 1 && (
+            <path
+              d={draftStroke.map((p, i) => `${i === 0 ? "M" : "L"} ${p[0]} ${p[1]}`).join(" ")}
+              fill="none"
+              stroke={tool === "highlighter" ? "#eab308" : penColor}
+              strokeOpacity={tool === "highlighter" ? 0.35 : 0.9}
+              strokeWidth={tool === "highlighter" ? 22 : penWidth}
+              strokeLinecap="round"
+              strokeLinejoin="round"
+            />
+          )}
         </svg>
 
-        {/* Cards */}
-        {canvasNodes.map((node) => {
+        {/* Draft Shape / Frame / Marquee Box */}
+        {draftBox && (
+          <div
+            style={{
+              position: "absolute",
+              left: draftBox.x,
+              top: draftBox.y,
+              width: draftBox.w,
+              height: draftBox.h,
+              border: "2px dashed var(--accent)",
+              background: "var(--accent-soft)",
+              borderRadius: tool === "frame" ? 12 : 8,
+              pointerEvents: "none",
+            }}
+          />
+        )}
+        {marquee && (
+          <div
+            style={{
+              position: "absolute",
+              left: marquee.x,
+              top: marquee.y,
+              width: marquee.w,
+              height: marquee.h,
+              border: "1.5px solid var(--accent)",
+              background: "var(--accent-soft)",
+              borderRadius: 4,
+              pointerEvents: "none",
+              zIndex: 999,
+            }}
+          />
+        )}
+
+        {/* Canvas Elements */}
+        {sortedNodes.map((node) => {
+          const isSelected = selectedSet.has(node.id);
+          const isSingleSelected = isSelected && selectedNodeIds.length === 1 && presentSlideIdx === null;
           const srcNote = node.type === "note" ? notes.find((n) => n.id === node.noteId) : null;
-          const preview = srcNote
-            ? srcNote.body
-                .split("\n")
-                .filter((l) => l.trim() && !l.startsWith("#"))
-                .slice(0, 3)
-                .join("\n")
-            : "";
+          const isEditing = editingNodeId === node.id;
 
           return (
             <div
               key={node.id}
-              className="canvas-card"
+              className={`canvas-element ${node.type === "note" || node.type === "sticky" ? "canvas-card" : ""}`}
+              onPointerDown={(e) => onNodePointerDown(e, node)}
+              onDoubleClick={(e) => {
+                e.stopPropagation();
+                if (!node.locked && (node.type === "shape" || node.type === "text" || node.type === "frame")) {
+                  setEditingNodeId(node.id);
+                }
+              }}
               style={{
+                position: "absolute",
                 left: node.x,
                 top: node.y,
                 width: node.w,
-                minHeight: node.h,
-                borderColor: linkFromId === node.id ? "var(--accent)" : undefined,
+                height: node.collapsed ? 38 : node.h,
+                transform: node.rotation ? `rotate(${node.rotation}deg)` : undefined,
+                outline: isSelected ? "2px solid var(--accent)" : undefined,
+                outlineOffset: node.type === "frame" ? 0 : 2,
+                borderRadius: node.type === "frame" ? 14 : node.type === "note" || node.type === "sticky" ? 12 : 4,
+                border:
+                  node.type === "frame"
+                    ? "1.5px dashed var(--border-strong)"
+                    : node.type === "note" || node.type === "sticky"
+                    ? `1px solid ${connectFromId === node.id ? "var(--accent)" : "var(--border-subtle)"}`
+                    : "none",
+                background:
+                  node.type === "frame"
+                    ? node.fillColor || "rgba(128,128,128,0.04)"
+                    : node.type === "sticky"
+                    ? node.fillColor || "var(--bg-surface)"
+                    : node.type === "note"
+                    ? "var(--bg-surface)"
+                    : "transparent",
+                boxShadow: node.type === "note" || node.type === "sticky" ? "var(--shadow-md)" : "none",
+                display: "flex",
+                flexDirection: "column",
+                userSelect: "none",
               }}
             >
-              <div
-                onPointerDown={(e) => startCardDrag(e, node.id, node.x, node.y)}
-                style={{
-                  padding: "7px 10px",
-                  borderBottom: "1px solid var(--border-subtle)",
-                  background: "var(--bg-sidebar)",
-                  display: "flex",
-                  alignItems: "center",
-                  justifyContent: "space-between",
-                  gap: 6,
-                  cursor: linkFromId ? "crosshair" : "grab",
-                  fontSize: 12,
-                }}
-              >
-                <span style={{ fontWeight: 600, display: "flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
-                  <span
-                    style={{
-                      width: 7,
-                      height: 7,
-                      borderRadius: "50%",
-                      background: node.type === "note" ? "var(--accent)" : "var(--status-info)",
-                      flexShrink: 0,
-                    }}
-                  />
-                  {node.type === "note" ? (
-                    <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-                      {srcNote?.title ?? "Note"}
-                    </span>
-                  ) : (
+              {/* FRAME ELEMENT */}
+              {node.type === "frame" && (
+                <div
+                  style={{
+                    position: "absolute",
+                    top: -26,
+                    left: 4,
+                    display: "flex",
+                    alignItems: "center",
+                    gap: 6,
+                    fontSize: 12,
+                    fontWeight: 600,
+                    color: "var(--text-secondary)",
+                  }}
+                >
+                  {isEditing ? (
                     <input
-                      type="text"
-                      value={node.title ?? "Sticky"}
-                      onChange={(e) => updateStickyTitle(node.id, e.target.value)}
+                      autoFocus
+                      value={node.title ?? "Frame"}
+                      onChange={(e) =>
+                        updateCanvasNodes((ns) =>
+                          ns.map((x) => (x.id === node.id ? { ...x, title: e.target.value } : x))
+                        )
+                      }
+                      onBlur={() => setEditingNodeId(null)}
                       style={{
-                        background: "transparent",
-                        border: "none",
-                        fontWeight: 600,
+                        background: "var(--bg-surface)",
+                        border: "1px solid var(--accent)",
+                        borderRadius: 5,
+                        padding: "1px 6px",
                         fontSize: 12,
-                        width: "100%",
+                        fontWeight: 600,
                         outline: "none",
                       }}
                     />
+                  ) : (
+                    <span>{node.title ?? "Frame"}</span>
                   )}
-                </span>
-                <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
-                  {node.type === "note" && node.noteId && (
-                    <button
-                      onClick={() => setActiveNote(node.noteId!, true)}
+                  {node.locked && <Lock size={11} />}
+                </div>
+              )}
+
+              {/* SHAPE ELEMENT (General + Rough.js Scribbled) */}
+              {node.type === "shape" && (
+                <>
+                  <CanvasShapeSvg node={node} />
+                  <div
+                    style={{
+                      position: "relative",
+                      zIndex: 1,
+                      flex: 1,
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      padding: 14,
+                      textAlign: node.textAlign ?? "center",
+                    }}
+                  >
+                    {isEditing ? (
+                      <textarea
+                        autoFocus
+                        value={node.text ?? ""}
+                        onChange={(e) =>
+                          updateCanvasNodes((ns) =>
+                            ns.map((x) => (x.id === node.id ? { ...x, text: e.target.value } : x))
+                          )
+                        }
+                        onBlur={() => setEditingNodeId(null)}
+                        style={{
+                          width: "100%",
+                          height: "100%",
+                          background: "transparent",
+                          border: "none",
+                          textAlign: "center",
+                          fontSize: node.fontSize ?? 13.5,
+                          fontWeight: 500,
+                          resize: "none",
+                          outline: "none",
+                          userSelect: "text",
+                        }}
+                      />
+                    ) : (
+                      <span
+                        style={{
+                          fontSize: node.fontSize ?? 13.5,
+                          fontWeight: 500,
+                          color: node.textColor ?? "var(--text-primary)",
+                          whiteSpace: "pre-wrap",
+                          wordBreak: "break-word",
+                        }}
+                      >
+                        {node.text}
+                      </span>
+                    )}
+                  </div>
+                </>
+              )}
+
+              {/* STANDALONE BORDERLESS TEXT */}
+              {node.type === "text" && (
+                <div style={{ flex: 1, display: "flex", alignItems: "center", padding: "4px 6px" }}>
+                  {isEditing ? (
+                    <textarea
+                      autoFocus
+                      value={node.text ?? ""}
+                      onChange={(e) =>
+                        updateCanvasNodes((ns) =>
+                          ns.map((x) => (x.id === node.id ? { ...x, text: e.target.value } : x))
+                        )
+                      }
+                      onBlur={() => setEditingNodeId(null)}
                       style={{
-                        background: "none",
+                        width: "100%",
+                        height: "100%",
+                        background: "transparent",
                         border: "none",
-                        color: "var(--link)",
-                        fontSize: 11,
-                        cursor: "pointer",
+                        fontSize: node.fontSize ?? 18,
+                        fontWeight: 600,
+                        resize: "none",
+                        outline: "none",
+                        userSelect: "text",
+                      }}
+                    />
+                  ) : (
+                    <div
+                      style={{
+                        fontSize: node.fontSize ?? 18,
+                        fontWeight: 600,
+                        color: node.textColor ?? "var(--text-primary)",
+                        whiteSpace: "pre-wrap",
                       }}
                     >
-                      Open
-                    </button>
+                      {node.text || "Double-click to edit"}
+                    </div>
                   )}
-                  <button
-                    onClick={() => setLinkFromId(linkFromId === node.id ? null : node.id)}
-                    title="Connect edge from this card"
-                    style={{
-                      background: "none",
-                      border: "none",
-                      color: linkFromId === node.id ? "var(--accent)" : "var(--text-muted)",
-                      cursor: "pointer",
-                      display: "inline-flex",
-                    }}
-                  >
-                    <Link2 size={12} />
-                  </button>
-                  <button
-                    onClick={() => deleteCanvasNode(node.id)}
-                    title="Remove card from canvas"
-                    style={{
-                      background: "none",
-                      border: "none",
-                      color: "var(--text-muted)",
-                      cursor: "pointer",
-                      display: "inline-flex",
-                    }}
-                  >
-                    <X size={12} />
-                  </button>
                 </div>
-              </div>
+              )}
 
-              {node.type === "note" ? (
-                <div
-                  style={{
-                    padding: 12,
-                    fontSize: 12.5,
-                    lineHeight: 1.6,
-                    color: "var(--text-secondary)",
-                    whiteSpace: "pre-wrap",
-                    userSelect: "text",
-                  }}
-                >
-                  {preview}
-                </div>
-              ) : (
-                <textarea
-                  value={node.text ?? ""}
-                  onChange={(e) => updateStickyNode(node.id, e.target.value)}
-                  style={{
-                    flex: 1,
-                    padding: 12,
-                    border: "none",
-                    background: "transparent",
-                    fontSize: 12.5,
-                    lineHeight: 1.6,
-                    resize: "none",
-                    outline: "none",
-                  }}
-                />
+              {/* FREEHAND PEN / HIGHLIGHTER STROKE */}
+              {node.type === "stroke" && <FreehandStrokeSvg node={node} />}
+
+              {/* LIVE EDITABLE NOTE CARD & STICKY CARD */}
+              {(node.type === "note" || node.type === "sticky") && (
+                <>
+                  <div
+                    style={{
+                      padding: "7px 10px",
+                      borderBottom: node.collapsed ? "none" : "1px solid var(--border-subtle)",
+                      background: "var(--bg-sidebar)",
+                      borderRadius: node.collapsed ? 11 : "11px 11px 0 0",
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "space-between",
+                      gap: 6,
+                      cursor: node.locked ? "default" : "grab",
+                      fontSize: 12,
+                    }}
+                  >
+                    <span style={{ fontWeight: 600, display: "flex", alignItems: "center", gap: 6, minWidth: 0, flex: 1 }}>
+                      <span
+                        style={{
+                          width: 7,
+                          height: 7,
+                          borderRadius: "50%",
+                          background: node.type === "note" ? "var(--accent)" : "var(--status-warn)",
+                          flexShrink: 0,
+                        }}
+                      />
+                      {node.type === "note" ? (
+                        <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                          {srcNote?.title ?? "Note"}
+                        </span>
+                      ) : (
+                        <input
+                          type="text"
+                          value={node.title ?? "Sticky"}
+                          onChange={(e) => updateStickyTitle(node.id, e.target.value)}
+                          style={{
+                            background: "transparent",
+                            border: "none",
+                            fontWeight: 600,
+                            fontSize: 12,
+                            width: "100%",
+                            outline: "none",
+                          }}
+                        />
+                      )}
+                      {node.locked && <Lock size={11} style={{ color: "var(--text-muted)" }} />}
+                    </span>
+                    <div style={{ display: "flex", alignItems: "center", gap: 3, flexShrink: 0 }}>
+                      {node.type === "note" && node.noteId && (
+                        <button
+                          onClick={() => setActiveNote(node.noteId!, true)}
+                          style={{
+                            background: "none",
+                            border: "none",
+                            color: "var(--link)",
+                            fontSize: 11,
+                            cursor: "pointer",
+                          }}
+                        >
+                          Open
+                        </button>
+                      )}
+                      <button
+                        onClick={() =>
+                          updateCanvasNodes((ns) =>
+                            ns.map((x) => (x.id === node.id ? { ...x, collapsed: !x.collapsed } : x))
+                          )
+                        }
+                        title={node.collapsed ? "Expand Card" : "Collapse Card"}
+                        style={{ background: "none", border: "none", color: "var(--text-muted)", cursor: "pointer", display: "inline-flex" }}
+                      >
+                        {node.collapsed ? <ChevronDown size={12} /> : <ChevronUp size={12} />}
+                      </button>
+                      <button
+                        onClick={() => setConnectFromId(connectFromId === node.id ? null : node.id)}
+                        title="Connect edge from this card"
+                        style={{
+                          background: "none",
+                          border: "none",
+                          color: connectFromId === node.id ? "var(--accent)" : "var(--text-muted)",
+                          cursor: "pointer",
+                          display: "inline-flex",
+                        }}
+                      >
+                        <Link2 size={12} />
+                      </button>
+                      <button
+                        onClick={() => deleteCanvasSelection([node.id])}
+                        title="Remove from canvas"
+                        style={{ background: "none", border: "none", color: "var(--text-muted)", cursor: "pointer", display: "inline-flex" }}
+                      >
+                        <X size={12} />
+                      </button>
+                    </div>
+                  </div>
+
+                  {!node.collapsed &&
+                    (node.type === "note" && srcNote ? (
+                      <textarea
+                        value={srcNote.body}
+                        onChange={(e) => updateNote(srcNote.id, { body: e.target.value })}
+                        placeholder="Edit live vault note right on canvas…"
+                        style={{
+                          flex: 1,
+                          padding: 12,
+                          border: "none",
+                          background: "transparent",
+                          fontFamily: "var(--lore-font-family)",
+                          fontSize: 13,
+                          lineHeight: 1.65,
+                          color: "var(--text-primary)",
+                          resize: "none",
+                          outline: "none",
+                          userSelect: "text",
+                        }}
+                      />
+                    ) : (
+                      <textarea
+                        value={node.text ?? ""}
+                        onChange={(e) => updateStickyNode(node.id, e.target.value)}
+                        style={{
+                          flex: 1,
+                          padding: 12,
+                          border: "none",
+                          background: "transparent",
+                          fontSize: 12.5,
+                          lineHeight: 1.6,
+                          resize: "none",
+                          outline: "none",
+                          userSelect: "text",
+                        }}
+                      />
+                    ))}
+                </>
+              )}
+
+              {/* 8-Point Resize + Rotation + Quick-Flow '+' Auto-Complete Handles */}
+              {isSingleSelected && !node.locked && (
+                <>
+                  {(["nw", "n", "ne", "e", "se", "s", "sw", "w"] as ResizeDir[]).map((dir) => {
+                    const pos: React.CSSProperties = {
+                      position: "absolute",
+                      width: 9,
+                      height: 9,
+                      borderRadius: 2,
+                      background: "var(--bg-surface)",
+                      border: "2px solid var(--accent)",
+                      zIndex: 10,
+                      cursor: `${dir}-resize`,
+                      left: dir.includes("w") ? -5 : dir.includes("e") ? undefined : "calc(50% - 4.5px)",
+                      right: dir.includes("e") ? -5 : undefined,
+                      top: dir.includes("n") ? -5 : dir.includes("s") ? undefined : "calc(50% - 4.5px)",
+                      bottom: dir.includes("s") ? -5 : undefined,
+                    };
+                    return <div key={dir} style={pos} onPointerDown={(e) => startResize(e, node, dir)} />;
+                  })}
+
+                  {/* Rotation Handle */}
+                  <button
+                    onPointerDown={(e) => startRotate(e, node)}
+                    title="Rotate (hold Shift to snap 15°)"
+                    style={{
+                      position: "absolute",
+                      top: -32,
+                      left: "calc(50% - 10px)",
+                      width: 20,
+                      height: 20,
+                      borderRadius: "50%",
+                      background: "var(--bg-elevated)",
+                      border: "1.5px solid var(--accent)",
+                      color: "var(--accent)",
+                      display: "flex",
+                      alignItems: "center",
+                      justifyContent: "center",
+                      cursor: "grab",
+                      zIndex: 12,
+                      padding: 0,
+                    }}
+                  >
+                    <RotateCw size={10} />
+                  </button>
+
+                  {/* Quick-Flow '+' Auto-Complete Buttons (Shapes, Stickies, Notes) */}
+                  {(node.type === "shape" || node.type === "sticky" || node.type === "note") && (
+                    <>
+                      {(["right", "bottom", "left", "top"] as const).map((dir) => (
+                        <button
+                          key={dir}
+                          onClick={(e) => {
+                            e.stopPropagation();
+                            spawnConnectedNode(node, dir);
+                          }}
+                          title={`Quick-Flow: Spawn connected node (${dir})`}
+                          style={{
+                            position: "absolute",
+                            width: 18,
+                            height: 18,
+                            borderRadius: "50%",
+                            border: "1px solid var(--accent)",
+                            background: "var(--bg-elevated)",
+                            color: "var(--accent)",
+                            display: "flex",
+                            alignItems: "center",
+                            justifyContent: "center",
+                            cursor: "pointer",
+                            padding: 0,
+                            zIndex: 11,
+                            opacity: 0.85,
+                            right: dir === "right" ? -26 : undefined,
+                            left: dir === "left" ? -26 : dir === "top" || dir === "bottom" ? "calc(50% - 9px)" : undefined,
+                            top: dir === "top" ? -56 : dir === "left" || dir === "right" ? "calc(50% - 9px)" : undefined,
+                            bottom: dir === "bottom" ? -26 : undefined,
+                          }}
+                        >
+                          <Plus size={11} />
+                        </button>
+                      ))}
+                    </>
+                  )}
+                </>
               )}
             </div>
           );

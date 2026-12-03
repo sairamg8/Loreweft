@@ -2,27 +2,47 @@ import { useEffect, useState } from "react";
 import type { Editor } from "@tiptap/react";
 import {
   Bold,
+  Check,
   Code,
   Heading1,
   Heading2,
   Highlighter,
   Italic,
+  Link2,
   Strikethrough,
   Underline,
+  Unlink,
 } from "lucide-react";
 
 interface BubbleToolbarProps {
   editor: Editor;
 }
 
+const HIGHLIGHT_COLORS = [
+  { label: "Warm Amber", color: "rgba(217, 147, 76, 0.34)" },
+  { label: "Soft Mint", color: "rgba(74, 163, 139, 0.30)" },
+  { label: "Calm Sky", color: "rgba(92, 158, 196, 0.30)" },
+  { label: "Gentle Rose", color: "rgba(200, 93, 107, 0.28)" },
+  { label: "Soft Violet", color: "rgba(134, 104, 199, 0.28)" },
+];
+
 export function BubbleToolbar({ editor }: BubbleToolbarProps) {
   const [coords, setCoords] = useState<{ top: number; left: number } | null>(null);
+  const [linkOpen, setLinkOpen] = useState(false);
+  const [linkUrl, setLinkUrl] = useState("");
+  const [colorOpen, setColorOpen] = useState(false);
   const [, setTick] = useState(0);
 
   useEffect(() => {
     const update = () => {
       const { from, to, empty } = editor.state.selection;
-      if (empty || !editor.isFocused) {
+      if (empty) {
+        setCoords(null);
+        setLinkOpen(false);
+        setColorOpen(false);
+        return;
+      }
+      if (!editor.isFocused && !linkOpen) {
         setCoords(null);
         return;
       }
@@ -30,7 +50,7 @@ export function BubbleToolbar({ editor }: BubbleToolbarProps) {
         const start = editor.view.coordsAtPos(from);
         const end = editor.view.coordsAtPos(to);
         const centerX = (start.left + end.right) / 2;
-        const halfWidth = 132;
+        const halfWidth = 175;
         setCoords({
           top: Math.max(54, start.top - 48),
           left: Math.max(halfWidth + 8, Math.min(window.innerWidth - halfWidth - 8, centerX)),
@@ -41,7 +61,14 @@ export function BubbleToolbar({ editor }: BubbleToolbarProps) {
       }
     };
 
-    const handleBlur = () => setCoords(null);
+    const handleBlur = () => {
+      setTimeout(() => {
+        if (!linkOpen) {
+          setCoords(null);
+          setColorOpen(false);
+        }
+      }, 120);
+    };
 
     editor.on("selectionUpdate", update);
     editor.on("transaction", update);
@@ -51,7 +78,7 @@ export function BubbleToolbar({ editor }: BubbleToolbarProps) {
       editor.off("transaction", update);
       editor.off("blur", handleBlur);
     };
-  }, [editor]);
+  }, [editor, linkOpen]);
 
   if (!coords) return null;
 
@@ -105,14 +132,19 @@ export function BubbleToolbar({ editor }: BubbleToolbarProps) {
       icon: Code,
       run: () => editor.chain().focus().toggleCode().run(),
     },
-    {
-      id: "highlight",
-      title: "Highlight",
-      active: editor.isActive("highlight"),
-      icon: Highlighter,
-      run: () => editor.chain().focus().toggleHighlight().run(),
-    },
   ];
+
+  const applyLink = () => {
+    const trimmed = linkUrl.trim();
+    if (!trimmed) {
+      editor.chain().focus().unsetLink().run();
+    } else {
+      const href = /^https?:\/\//i.test(trimmed) ? trimmed : `https://${trimmed}`;
+      editor.chain().focus().extendMarkRange("link").setLink({ href }).run();
+    }
+    setLinkOpen(false);
+    setLinkUrl("");
+  };
 
   return (
     <div
@@ -123,8 +155,13 @@ export function BubbleToolbar({ editor }: BubbleToolbarProps) {
         left: coords.left,
         transform: "translateX(-50%)",
         zIndex: 85,
+        display: "flex",
+        alignItems: "center",
+        gap: 2,
       }}
-      onMouseDown={(e) => e.preventDefault()}
+      onMouseDown={(e) => {
+        if ((e.target as HTMLElement).tagName !== "INPUT") e.preventDefault();
+      }}
     >
       {actions.map((a) => {
         const Icon = a.icon;
@@ -139,6 +176,138 @@ export function BubbleToolbar({ editor }: BubbleToolbarProps) {
           </button>
         );
       })}
+
+      {/* Multi-color Highlight Picker */}
+      <div style={{ position: "relative" }}>
+        <button
+          title="Highlight Color"
+          onClick={() => {
+            setColorOpen((v) => !v);
+            setLinkOpen(false);
+          }}
+          className={`affine-bubble-btn ${editor.isActive("highlight") ? "active" : ""}`}
+        >
+          <Highlighter size={14} />
+        </button>
+        {colorOpen && (
+          <div
+            className="affine-floating-menu"
+            style={{
+              position: "absolute",
+              top: 34,
+              left: "50%",
+              transform: "translateX(-50%)",
+              display: "flex",
+              alignItems: "center",
+              gap: 6,
+              padding: "6px 8px",
+            }}
+          >
+            {HIGHLIGHT_COLORS.map((hc) => (
+              <button
+                key={hc.label}
+                title={hc.label}
+                onClick={() => {
+                  editor.chain().focus().toggleHighlight({ color: hc.color }).run();
+                  setColorOpen(false);
+                }}
+                style={{
+                  width: 18,
+                  height: 18,
+                  borderRadius: "50%",
+                  background: hc.color,
+                  border: "1px solid var(--border-strong)",
+                  cursor: "pointer",
+                }}
+              />
+            ))}
+            <button
+              title="Clear Highlight"
+              onClick={() => {
+                editor.chain().focus().unsetHighlight().run();
+                setColorOpen(false);
+              }}
+              style={{
+                fontSize: 10.5,
+                padding: "2px 5px",
+                borderRadius: 4,
+                border: "1px solid var(--border-subtle)",
+                background: "var(--bg-surface)",
+                cursor: "pointer",
+              }}
+            >
+              ×
+            </button>
+          </div>
+        )}
+      </div>
+
+      {/* Hyperlink Editor */}
+      <button
+        title={editor.isActive("link") ? "Edit / Remove Link" : "Add Link"}
+        onClick={() => {
+          const prev = (editor.getAttributes("link").href as string | undefined) ?? "";
+          setLinkUrl(prev);
+          setLinkOpen((v) => !v);
+          setColorOpen(false);
+        }}
+        className={`affine-bubble-btn ${editor.isActive("link") ? "active" : ""}`}
+      >
+        <Link2 size={14} />
+      </button>
+
+      {linkOpen && (
+        <div
+          className="affine-floating-menu"
+          style={{
+            position: "absolute",
+            top: 36,
+            right: 0,
+            display: "flex",
+            alignItems: "center",
+            gap: 4,
+            padding: 6,
+          }}
+        >
+          <input
+            autoFocus
+            type="url"
+            value={linkUrl}
+            onChange={(e) => setLinkUrl(e.target.value)}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                applyLink();
+              }
+            }}
+            placeholder="https://…"
+            style={{
+              width: 180,
+              padding: "4px 7px",
+              borderRadius: 6,
+              border: "1px solid var(--border-subtle)",
+              background: "var(--bg-surface)",
+              fontSize: 12,
+              outline: "none",
+            }}
+          />
+          <button className="affine-bubble-btn active" onClick={applyLink} title="Apply Link">
+            <Check size={13} />
+          </button>
+          {editor.isActive("link") && (
+            <button
+              className="affine-bubble-btn"
+              onClick={() => {
+                editor.chain().focus().unsetLink().run();
+                setLinkOpen(false);
+              }}
+              title="Remove Link"
+            >
+              <Unlink size={13} />
+            </button>
+          )}
+        </div>
+      )}
     </div>
   );
 }

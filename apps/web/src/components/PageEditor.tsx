@@ -19,20 +19,34 @@ import {
   Copy,
   GripVertical,
   Plus,
+  Search,
+  Star,
   Trash2,
+  X,
 } from "lucide-react";
 import { editorJsonToMarkdown, markdownToEditorHtml } from "../lib/editorMarkdown";
 import { useVaultStore } from "../store/useVaultStore";
 import type { NoteStatus } from "../types/vault";
 import { BubbleToolbar } from "./editor/BubbleToolbar";
-import { Callout } from "./editor/CalloutExtension";
+import { Callout, type CalloutKind } from "./editor/CalloutExtension";
 import { SlashMenu } from "./editor/SlashMenu";
 import { WikilinkDecorator } from "./editor/WikilinkExtension";
 import { WikilinkMenu } from "./editor/WikilinkMenu";
 
+const DOC_ICONS = ["📝", "🧭", "⚡", "🧠", "📐", "📌", "📚", "🚀", "🔬", "🎨"];
+const CALLOUT_KINDS: CalloutKind[] = ["tip", "note", "info", "warning", "danger"];
+
 export function PageEditor() {
-  const { notes, activeNoteId, updateNote, deleteNote, setActiveNote, createNote } = useVaultStore();
-  const note = notes.find((n) => n.id === activeNoteId) ?? notes[0];
+  const {
+    notes,
+    activeNoteId,
+    updateNote,
+    deleteNote,
+    toggleFavoriteNote,
+    setActiveNote,
+    createNote,
+  } = useVaultStore();
+  const note = notes.find((n) => n.id === activeNoteId && !n.trashedAt) ?? notes.find((n) => !n.trashedAt) ?? notes[0];
 
   // Always-fresh refs to eliminate stale closure bugs inside useEditor callbacks (P0 #1)
   const activeNoteRef = useRef(note);
@@ -41,6 +55,13 @@ export function PageEditor() {
   notesRef.current = notes;
 
   const [propsExpanded, setPropsExpanded] = useState(false);
+  const [iconPickerOpen, setIconPickerOpen] = useState(false);
+  const [newPropKey, setNewPropKey] = useState("");
+  const [newPropVal, setNewPropVal] = useState("");
+  const [findOpen, setFindOpen] = useState(false);
+  const [findQuery, setFindQuery] = useState("");
+  const [replaceQuery, setReplaceQuery] = useState("");
+  const [, setEditorTick] = useState(0);
   const [slashState, setSlashState] = useState<{
     open: boolean;
     query: string;
@@ -65,7 +86,7 @@ export function PageEditor() {
   const editor = useEditor({
     extensions: [
       StarterKit.configure({
-        heading: { levels: [1, 2, 3] },
+        heading: { levels: [1, 2, 3, 4, 5, 6] },
       }),
       Placeholder.configure({
         placeholder: "Type '/' for commands, '[[' to link a note...",
@@ -73,7 +94,7 @@ export function PageEditor() {
       TaskList,
       TaskItem.configure({ nested: true }),
       Underline,
-      Highlight.configure({ multicolor: false }),
+      Highlight.configure({ multicolor: true }),
       Link.configure({ openOnClick: false }),
       Table.configure({ resizable: true }),
       TableRow,
@@ -109,6 +130,7 @@ export function PageEditor() {
       setSlashState((s) => (s.open ? { ...s, open: false } : s));
       setWikiState((s) => (s.open ? { ...s, open: false } : s));
       setBlockMenuOpen(false);
+      setEditorTick((t) => t + 1);
     },
     onBlur: () => {
       setTimeout(() => {
@@ -293,57 +315,243 @@ export function PageEditor() {
     setBlockMenuOpen(false);
   };
 
+  // In-page Find & Replace shortcut (Ctrl/Cmd+F)
+  useEffect(() => {
+    const onKey = (e: KeyboardEvent) => {
+      if ((e.metaKey || e.ctrlKey) && e.key.toLowerCase() === "f") {
+        e.preventDefault();
+        setFindOpen((v) => !v);
+      } else if (e.key === "Escape" && findOpen) {
+        setFindOpen(false);
+      }
+    };
+    window.addEventListener("keydown", onKey);
+    return () => window.removeEventListener("keydown", onKey);
+  }, [findOpen]);
+
   if (!note) return null;
+
+  const findMatchCount =
+    findQuery.trim().length > 0
+      ? note.body.toLowerCase().split(findQuery.toLowerCase()).length - 1
+      : 0;
+
+  const handleReplaceAll = () => {
+    const q = findQuery;
+    if (!q) return;
+    const escaped = q.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+    const nextBody = note.body.replace(new RegExp(escaped, "gi"), replaceQuery);
+    updateNote(note.id, { body: nextBody });
+  };
+
+  const addCustomProperty = () => {
+    const k = newPropKey.trim();
+    if (!k) return;
+    updateNote(note.id, {
+      properties: { ...(note.properties ?? {}), [k]: newPropVal.trim() },
+    });
+    setNewPropKey("");
+    setNewPropVal("");
+  };
+
+  const removeCustomProperty = (key: string) => {
+    const next = { ...(note.properties ?? {}) };
+    delete next[key];
+    updateNote(note.id, { properties: next });
+  };
+
+  const inTable = editor?.isActive("table") ?? false;
+  const inCallout = editor?.isActive("callout") ?? false;
+  const activeCalloutKind = (editor?.getAttributes("callout").kind as CalloutKind | undefined) ?? "tip";
 
   return (
     <div className="page-scroll">
-      <article className="lore-prose">
-        {/* Controlled Title Input (Live Sync, Enter moves cleanly into TipTap body) */}
-        <input
-          type="text"
-          className="lore-title-input"
-          value={note.title}
-          placeholder="Untitled Note"
-          onChange={(e) => updateNote(note.id, { title: e.target.value })}
-          onKeyDown={(e) => {
-            if (e.key === "Enter") {
-              e.preventDefault();
-              editor?.chain().focus("start").run();
-            }
+      {/* In-Page Find & Replace Bar (Ctrl/⌘F) */}
+      {findOpen && (
+        <div
+          style={{
+            position: "sticky",
+            top: 8,
+            zIndex: 45,
+            maxWidth: 680,
+            margin: "0 auto 14px",
+            padding: "8px 12px",
+            borderRadius: 10,
+            background: "var(--bg-elevated)",
+            border: "1px solid var(--border-subtle)",
+            boxShadow: "var(--shadow-md)",
+            display: "flex",
+            alignItems: "center",
+            flexWrap: "wrap",
+            gap: 6,
+            fontSize: 12,
           }}
-        />
-
-        {/* Collapsible Properties Strip */}
-        <div style={{ marginBottom: 20 }}>
-          <button
-            onClick={() => setPropsExpanded((v) => !v)}
+        >
+          <Search size={13} style={{ color: "var(--text-muted)" }} />
+          <input
+            autoFocus
+            value={findQuery}
+            onChange={(e) => setFindQuery(e.target.value)}
+            placeholder="Find in note…"
             style={{
-              display: "inline-flex",
-              alignItems: "center",
-              gap: 6,
-              padding: "3px 8px",
+              flex: 1,
+              minWidth: 120,
+              padding: "4px 8px",
               borderRadius: 6,
+              border: "1px solid var(--border-subtle)",
+              background: "var(--bg-surface)",
+              outline: "none",
+            }}
+          />
+          <span style={{ fontFamily: "var(--font-mono)", fontSize: 11, color: "var(--text-muted)" }}>
+            {findMatchCount} match{findMatchCount === 1 ? "" : "es"}
+          </span>
+          <input
+            value={replaceQuery}
+            onChange={(e) => setReplaceQuery(e.target.value)}
+            placeholder="Replace with…"
+            style={{
+              flex: 1,
+              minWidth: 120,
+              padding: "4px 8px",
+              borderRadius: 6,
+              border: "1px solid var(--border-subtle)",
+              background: "var(--bg-surface)",
+              outline: "none",
+            }}
+          />
+          <button
+            className="icon-btn bordered"
+            disabled={findMatchCount === 0}
+            onClick={handleReplaceAll}
+            style={{ height: 26, fontSize: 11.5 }}
+          >
+            Replace All
+          </button>
+          <button className="icon-btn" onClick={() => setFindOpen(false)} title="Close (Esc)">
+            <X size={14} />
+          </button>
+        </div>
+      )}
+
+      <article className="lore-prose">
+        {/* Doc Icon + Controlled Title + Favorite Star */}
+        <div style={{ display: "flex", alignItems: "center", gap: 10, position: "relative" }}>
+          <button
+            onClick={() => setIconPickerOpen((v) => !v)}
+            title="Choose document icon"
+            style={{
+              fontSize: 28,
+              lineHeight: 1,
+              background: "none",
               border: "none",
-              background: "transparent",
-              color: "var(--text-muted)",
-              fontSize: 12,
               cursor: "pointer",
+              padding: "2px 4px",
+              borderRadius: 8,
             }}
           >
-            {propsExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
-            <span>Properties</span>
-            <span style={{ opacity: 0.7 }}>· {note.status}</span>
-            <span style={{ color: "var(--link)" }}>{note.tags.map((t) => `#${t}`).join(" ")}</span>
+            {note.icon ?? "📝"}
           </button>
+          {iconPickerOpen && (
+            <div
+              className="affine-floating-menu"
+              style={{
+                position: "absolute",
+                top: 44,
+                left: 0,
+                display: "flex",
+                gap: 4,
+                padding: 6,
+                zIndex: 55,
+              }}
+            >
+              {DOC_ICONS.map((ic) => (
+                <button
+                  key={ic}
+                  onClick={() => {
+                    updateNote(note.id, { icon: ic });
+                    setIconPickerOpen(false);
+                  }}
+                  style={{
+                    fontSize: 18,
+                    padding: "4px 6px",
+                    border: "none",
+                    background: "transparent",
+                    borderRadius: 6,
+                    cursor: "pointer",
+                  }}
+                >
+                  {ic}
+                </button>
+              ))}
+            </div>
+          )}
+
+          <input
+            type="text"
+            className="lore-title-input"
+            value={note.title}
+            placeholder="Untitled Note"
+            onChange={(e) => updateNote(note.id, { title: e.target.value })}
+            onKeyDown={(e) => {
+              if (e.key === "Enter") {
+                e.preventDefault();
+                editor?.chain().focus("start").run();
+              }
+            }}
+          />
+
+          <button
+            className="icon-btn"
+            onClick={() => toggleFavoriteNote(note.id)}
+            title={note.favorite ? "Remove from Favorites" : "Pin to Favorites"}
+            style={{ color: note.favorite ? "var(--status-warn)" : "var(--text-muted)", flexShrink: 0 }}
+          >
+            <Star size={16} fill={note.favorite ? "currentColor" : "none"} />
+          </button>
+        </div>
+
+        {/* Collapsible Properties Strip + Quick Find trigger */}
+        <div style={{ marginBottom: 18 }}>
+          <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
+            <button
+              onClick={() => setPropsExpanded((v) => !v)}
+              style={{
+                display: "inline-flex",
+                alignItems: "center",
+                gap: 6,
+                padding: "3px 8px",
+                borderRadius: 6,
+                border: "none",
+                background: "transparent",
+                color: "var(--text-muted)",
+                fontSize: 12,
+                cursor: "pointer",
+              }}
+            >
+              {propsExpanded ? <ChevronDown size={13} /> : <ChevronRight size={13} />}
+              <span>Properties</span>
+              <span style={{ opacity: 0.7 }}>· {note.status}</span>
+              <span style={{ color: "var(--link)" }}>{note.tags.map((t) => `#${t}`).join(" ")}</span>
+            </button>
+            <button
+              className="icon-btn"
+              onClick={() => setFindOpen((v) => !v)}
+              title="Find & Replace in Note (Ctrl/⌘F)"
+              style={{ fontSize: 11.5, color: "var(--text-muted)" }}
+            >
+              <Search size={13} />
+            </button>
+          </div>
 
           {propsExpanded && (
             <div className="properties-card" style={{ marginTop: 8, marginBottom: 4 }}>
               <div style={{ display: "flex", justifyContent: "space-between", color: "var(--text-muted)", fontSize: 11 }}>
                 <span style={{ fontFamily: "var(--font-mono)" }}>id: {note.id}</span>
-                {notes.length > 1 && (
+                {notes.filter((n) => !n.trashedAt).length > 1 && (
                   <button
                     onClick={() => deleteNote(note.id)}
-                    title="Delete note"
+                    title="Move note to Trash"
                     style={{ background: "none", border: "none", color: "var(--text-muted)", cursor: "pointer" }}
                   >
                     <Trash2 size={13} />
@@ -389,10 +597,124 @@ export function PageEditor() {
                     style={{ background: "transparent", border: "none", textAlign: "right", color: "var(--link)", fontWeight: 500, width: 130, outline: "none" }}
                   />
                 </div>
+                {Object.entries(note.properties ?? {}).map(([k, v]) => (
+                  <div key={k} className="prop-cell">
+                    <span style={{ color: "var(--text-secondary)" }}>{k}</span>
+                    <span style={{ display: "inline-flex", alignItems: "center", gap: 4 }}>
+                      <input
+                        type="text"
+                        value={v}
+                        onChange={(e) =>
+                          updateNote(note.id, {
+                            properties: { ...(note.properties ?? {}), [k]: e.target.value },
+                          })
+                        }
+                        style={{ background: "transparent", border: "none", textAlign: "right", fontWeight: 500, width: 96, outline: "none" }}
+                      />
+                      <button
+                        onClick={() => removeCustomProperty(k)}
+                        style={{ background: "none", border: "none", color: "var(--text-muted)", cursor: "pointer", padding: 0 }}
+                      >
+                        <X size={11} />
+                      </button>
+                    </span>
+                  </div>
+                ))}
+              </div>
+              <div style={{ display: "flex", gap: 6, marginTop: 8 }}>
+                <input
+                  value={newPropKey}
+                  onChange={(e) => setNewPropKey(e.target.value)}
+                  placeholder="Custom key (e.g. priority)"
+                  style={{ flex: 1, padding: "4px 7px", borderRadius: 6, border: "1px solid var(--border-subtle)", background: "var(--bg-surface)", fontSize: 11.5, outline: "none" }}
+                />
+                <input
+                  value={newPropVal}
+                  onChange={(e) => setNewPropVal(e.target.value)}
+                  onKeyDown={(e) => e.key === "Enter" && addCustomProperty()}
+                  placeholder="Value (e.g. P0)"
+                  style={{ flex: 1, padding: "4px 7px", borderRadius: 6, border: "1px solid var(--border-subtle)", background: "var(--bg-surface)", fontSize: 11.5, outline: "none" }}
+                />
+                <button className="icon-btn bordered" onClick={addCustomProperty} style={{ height: 26, fontSize: 11 }}>
+                  + Prop
+                </button>
               </div>
             </div>
           )}
         </div>
+
+        {/* Contextual Table Row/Col Controls Bar (when cursor is inside a Table) */}
+        {inTable && editor && (
+          <div
+            onMouseDown={(e) => e.preventDefault()}
+            style={{
+              display: "flex",
+              alignItems: "center",
+              flexWrap: "wrap",
+              gap: 4,
+              padding: "6px 10px",
+              marginBottom: 12,
+              borderRadius: 9,
+              background: "var(--bg-elevated)",
+              border: "1px solid var(--border-subtle)",
+              fontSize: 11.5,
+            }}
+          >
+            <span style={{ color: "var(--text-muted)", fontWeight: 600, marginRight: 4 }}>Table:</span>
+            <button className="icon-btn bordered" style={{ height: 24, fontSize: 11 }} onClick={() => editor.chain().focus().addRowAfter().run()}>
+              + Row
+            </button>
+            <button className="icon-btn bordered" style={{ height: 24, fontSize: 11 }} onClick={() => editor.chain().focus().deleteRow().run()}>
+              - Row
+            </button>
+            <button className="icon-btn bordered" style={{ height: 24, fontSize: 11 }} onClick={() => editor.chain().focus().addColumnAfter().run()}>
+              + Col
+            </button>
+            <button className="icon-btn bordered" style={{ height: 24, fontSize: 11 }} onClick={() => editor.chain().focus().deleteColumn().run()}>
+              - Col
+            </button>
+            <button className="icon-btn bordered" style={{ height: 24, fontSize: 11 }} onClick={() => editor.chain().focus().toggleHeaderRow().run()}>
+              Header
+            </button>
+            <button
+              className="icon-btn bordered"
+              style={{ height: 24, fontSize: 11, color: "var(--status-warn)" }}
+              onClick={() => editor.chain().focus().deleteTable().run()}
+            >
+              Delete Table
+            </button>
+          </div>
+        )}
+
+        {/* Contextual Callout Kind Switcher (when cursor is inside a Callout) */}
+        {inCallout && editor && (
+          <div
+            onMouseDown={(e) => e.preventDefault()}
+            style={{
+              display: "flex",
+              alignItems: "center",
+              gap: 5,
+              padding: "5px 10px",
+              marginBottom: 12,
+              borderRadius: 9,
+              background: "var(--bg-elevated)",
+              border: "1px solid var(--border-subtle)",
+              fontSize: 11.5,
+            }}
+          >
+            <span style={{ color: "var(--text-muted)", fontWeight: 600 }}>Callout Type:</span>
+            {CALLOUT_KINDS.map((k) => (
+              <button
+                key={k}
+                className={`icon-btn bordered ${activeCalloutKind === k ? "active" : ""}`}
+                style={{ height: 24, fontSize: 11, textTransform: "capitalize" }}
+                onClick={() => editor.chain().focus().updateAttributes("callout", { kind: k }).run()}
+              >
+                {k}
+              </button>
+            ))}
+          </div>
+        )}
 
         {/* TipTap / ProseMirror AFFiNE-Style Rich Block Surface (expanded left hit zone for gutter) */}
         <div
