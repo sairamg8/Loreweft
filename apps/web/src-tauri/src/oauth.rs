@@ -5,7 +5,7 @@ use std::net::TcpListener;
 use std::path::{Path, PathBuf};
 #[cfg(not(any(target_os = "android", target_os = "ios")))]
 use std::process::Command;
-use std::sync::OnceLock;
+use std::sync::{Arc, OnceLock};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use base64::engine::general_purpose::URL_SAFE_NO_PAD;
@@ -278,6 +278,28 @@ fn save_tokens(tokens: &StoredTokens) -> Result<(), String> {
     write_private_file(&path, &serialized)
 }
 
+/// Builds a preconfigured rustls HTTP client backed by Mozilla `webpki-roots`.
+/// Using explicit roots avoids `rustls-platform-verifier`'s Android JNI requirement,
+/// which would otherwise panic on Tokio worker threads inside async Tauri commands.
+fn build_oauth_http_client() -> Result<reqwest::Client, String> {
+    let mut root_store = rustls::RootCertStore::empty();
+    root_store.extend(webpki_roots::TLS_SERVER_ROOTS.iter().cloned());
+
+    let tls_config = rustls::ClientConfig::builder_with_provider(Arc::new(
+        rustls::crypto::aws_lc_rs::default_provider(),
+    ))
+    .with_safe_default_protocol_versions()
+    .map_err(|e| format!("Failed to configure TLS protocol versions: {}", e))?
+    .with_root_certificates(root_store)
+    .with_no_client_auth();
+
+    reqwest::Client::builder()
+        .timeout(Duration::from_secs(20))
+        .tls_backend_preconfigured(tls_config)
+        .build()
+        .map_err(|e| format!("Failed to build OAuth HTTP client: {}", e))
+}
+
 fn random_urlsafe(num_bytes: usize) -> Result<String, String> {
     let mut buf = vec![0u8; num_bytes];
     getrandom::fill(&mut buf).map_err(|e| format!("RNG error: {}", e))?;
@@ -540,7 +562,7 @@ pub async fn oauth_google_sign_in() -> Result<String, String> {
         form.push(("client_secret", cfg.client_secret.clone()));
     }
 
-    let client = reqwest::Client::new();
+    let client = build_oauth_http_client()?;
     let res = client
         .post(&cfg.token_uri)
         .form(&form)
@@ -596,7 +618,7 @@ pub async fn oauth_google_access_token() -> Result<String, String> {
         form.push(("client_secret", cfg.client_secret.clone()));
     }
 
-    let client = reqwest::Client::new();
+    let client = build_oauth_http_client()?;
     let res = client
         .post(&cfg.token_uri)
         .form(&form)
@@ -631,7 +653,7 @@ pub async fn oauth_google_device_start() -> Result<DeviceFlowStartDto, String> {
         "Google OAuth client is not configured.".to_string()
     })?;
 
-    let client = reqwest::Client::new();
+    let client = build_oauth_http_client()?;
     let res = client
         .post(GOOGLE_DEVICE_URI)
         .form(&[
@@ -694,7 +716,7 @@ pub async fn oauth_google_device_poll(device_code: String) -> Result<DeviceFlowP
         form.push(("client_secret", cfg.client_secret.clone()));
     }
 
-    let client = reqwest::Client::new();
+    let client = build_oauth_http_client()?;
     let res = match client.post(&cfg.token_uri).form(&form).send().await {
         Ok(r) => r,
         Err(_) => {
@@ -758,4 +780,15 @@ pub async fn oauth_google_device_poll(device_code: String) -> Result<DeviceFlowP
         access_token: Some(stored.access_token),
         error: None,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::build_oauth_http_client;
+
+    #[test]
+    fn builds_preconfigured_webpki_http_client() {
+        let client = build_oauth_http_client();
+        assert!(client.is_ok(), "expected TLS client to build cleanly: {:?}", client.err());
+    }
 }

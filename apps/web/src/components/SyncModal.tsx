@@ -67,7 +67,11 @@ export function SyncModal({ open, onClose }: SyncModalProps) {
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   useEffect(() => {
-    if (!open || !nativeRuntime) return;
+    if (!open) {
+      setBusy(false);
+      return;
+    }
+    if (!nativeRuntime) return;
     getDesktopGoogleOAuthStatus()
       .then((status) => {
         setOauthStatus(status);
@@ -286,6 +290,23 @@ export function SyncModal({ open, onClose }: SyncModalProps) {
           </strong>{" "}
           · {attachments.length} attachment{attachments.length === 1 ? "" : "s"} · AES-256-GCM E2EE
         </div>
+
+        {/* Primary Feedback Banner (always visible near the top on mobile & desktop) */}
+        {feedback && (
+          <div
+            style={{
+              padding: "9px 12px",
+              borderRadius: 9,
+              fontSize: 12,
+              lineHeight: 1.45,
+              background: "var(--bg-surface)",
+              border: `1px solid ${feedback.ok ? "var(--status-ok)" : "var(--status-warn)"}`,
+              color: feedback.ok ? "var(--status-ok)" : "var(--status-warn)",
+            }}
+          >
+            {feedback.text}
+          </div>
+        )}
 
         {/* Google Account Card (Desktop PKCE or Android Device Flow) */}
         {nativeRuntime && (
@@ -533,22 +554,6 @@ export function SyncModal({ open, onClose }: SyncModalProps) {
             />
           </div>
         </div>
-
-        {feedback && (
-          <div
-            style={{
-              padding: "9px 12px",
-              borderRadius: 9,
-              fontSize: 12,
-              lineHeight: 1.45,
-              background: "var(--bg-surface)",
-              border: `1px solid ${feedback.ok ? "var(--status-ok)" : "var(--status-warn)"}`,
-              color: feedback.ok ? "var(--status-ok)" : "var(--status-warn)",
-            }}
-          >
-            {feedback.text}
-          </div>
-        )}
       </div>
     </div>
   );

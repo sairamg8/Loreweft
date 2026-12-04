@@ -123,10 +123,18 @@ class MainActivity : TauriActivity() {
     fun openExternalUrl(url: String) {
       runOnUiThread {
         try {
-          val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url))
-          intent.addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+          val intent = Intent(Intent.ACTION_VIEW, Uri.parse(url)).apply {
+            addCategory(Intent.CATEGORY_BROWSABLE)
+            addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)
+          }
           startActivity(intent)
-        } catch (_: Exception) {
+        } catch (err: Exception) {
+          android.util.Log.e("LoreweftAndroid", "Failed to open external URL: $url", err)
+          try {
+            startActivity(Intent.createChooser(Intent(Intent.ACTION_VIEW, Uri.parse(url)), "Open in browser"))
+          } catch (fallbackErr: Exception) {
+            android.util.Log.e("LoreweftAndroid", "Chooser fallback failed for URL: $url", fallbackErr)
+          }
         }
       }
     }
