@@ -6,9 +6,10 @@ interface CommandPaletteProps {
   open: boolean;
   onClose: () => void;
   onOpenSync: () => void;
+  onOpenSettings: () => void;
 }
 
-export function CommandPalette({ open, onClose, onOpenSync }: CommandPaletteProps) {
+export function CommandPalette({ open, onClose, onOpenSync, onOpenSettings }: CommandPaletteProps) {
   const {
     workspaces,
     activeWorkspaceId,
@@ -63,6 +64,7 @@ export function CommandPalette({ open, onClose, onOpenSync }: CommandPaletteProp
       { id: "cmd-tomorrow", label: "Plan Tomorrow's Daily Note", sub: "Command · Schedule ahead", run: () => openTomorrowNote() },
       { id: "cmd-new", label: "Create New Note", sub: "Command", run: () => createNote("Projects", "Untitled Note") },
       { id: "cmd-files", label: "Open Files & Attachment Manager", sub: "View · Upload / Orphans", run: () => setMode("attachments") },
+      { id: "cmd-settings", label: "Open Global Settings (Delete Demo Data)", sub: "Settings · ⌘,", run: () => onOpenSettings() },
       { id: "cmd-sync", label: "Google Drive E2EE Sync & Backups", sub: "Sync Settings", run: () => onOpenSync() },
       { id: "cmd-canvas", label: "Switch to Infinite Canvas", sub: "View", run: () => setMode("canvas") },
       { id: "cmd-col", label: "Switch to Collections (Table / Kanban)", sub: "View", run: () => setMode("collections") },

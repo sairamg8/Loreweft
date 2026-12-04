@@ -449,6 +449,44 @@ function expandFolderAncestors(folderList: string[]): string[] {
   return Array.from(set).sort((a, b) => a.localeCompare(b));
 }
 
+export const DEMO_NOTE_IDS = new Set([
+  "01JE5X9K2M",
+  "01JE5X9K3P",
+  "01JE5X9K4R",
+  "01JE5X9K5T",
+  "01JE5X9K6V",
+]);
+
+const DEMO_NOTE_KEYS = new Set([
+  "Projects::Loreweft Architecture",
+  "Projects::Google Drive E2EE Sync",
+  "Knowledge::Typography & Reading Comfort",
+  "Knowledge::Local-First Software",
+  "Daily::2026-12-03",
+  "Daily::2026-12-02",
+]);
+
+export const DEMO_CANVAS_NODE_IDS = new Set(["c1", "c2", "c3", "c4"]);
+export const DEMO_CANVAS_EDGE_IDS = new Set(["e1", "e2", "e3"]);
+
+export function isDemoNoteItem(note: VaultNote): boolean {
+  return DEMO_NOTE_IDS.has(note.id) || DEMO_NOTE_KEYS.has(`${note.folder}::${note.title}`);
+}
+
+function makeBlankNote(title = "Quick Note", folder = "Inbox"): VaultNote {
+  const ts = Date.now();
+  return {
+    id: uid("01LW"),
+    folder,
+    title,
+    status: "backlog",
+    tags: [],
+    createdAt: ts,
+    updatedAt: ts,
+    body: "",
+  };
+}
+
 interface CreateWorkspaceInput {
   name: string;
   icon?: string;
@@ -464,6 +502,7 @@ interface VaultStore {
   workspaces: WorkspaceRecord[];
   activeWorkspaceId: string;
   workspacesReady: boolean;
+  demoDataCleared: boolean;
 
   // Active workspace data
   notes: VaultNote[];
@@ -576,6 +615,8 @@ interface VaultStore {
   pullFromGoogleDrive: () => Promise<{ ok: boolean; message: string }>;
   exportEncryptedBackup: (passphrase: string) => Promise<EncryptedEnvelope>;
   importEncryptedBackup: (envelope: EncryptedEnvelope, passphrase: string) => Promise<void>;
+  deleteAllDemoData: () => Promise<{ removedNotes: number; removedCanvasItems: number }>;
+  resetActiveWorkspaceToBlank: () => Promise<void>;
   markDirty: () => void;
 }
 
@@ -661,6 +702,7 @@ export const useVaultStore = create<VaultStore>()(
       workspaces: [DEFAULT_WORKSPACE],
       activeWorkspaceId: DEFAULT_WORKSPACE.id,
       workspacesReady: false,
+      demoDataCleared: false,
 
       notes: SEED_NOTES,
       folders: expandFolderAncestors(SEED_NOTES.map((n) => n.folder)),
@@ -988,11 +1030,13 @@ export const useVaultStore = create<VaultStore>()(
               return dtoToVaultNote(dto);
             });
 
-            // Brand-new empty folder: seed a clean Welcome note (or starter pack for the very first default vault)
+            // Brand-new empty folder: seed a clean Welcome note (or starter pack only if demo data wasn't cleared)
             if (loadedNotes.length === 0) {
               const seed =
-                target.id === "ws_default"
+                target.id === "ws_default" && !get().demoDataCleared
                   ? SEED_NOTES
+                  : get().demoDataCleared
+                  ? [makeBlankNote()]
                   : [makeWelcomeNote(target.name)];
               for (const n of seed) {
                 const rel = await saveDiskNote(target.path, n);
@@ -2297,6 +2341,143 @@ export const useVaultStore = create<VaultStore>()(
         persistActiveWorkspaceSnapshot(get());
       },
 
+      deleteAllDemoData: async () => {
+        await flushAllPendingWrites();
+        const state = get();
+        const demoNotes = state.notes.filter(isDemoNoteItem);
+        const demoNoteIdSet = new Set(demoNotes.map((n) => n.id));
+        const vaultPath = state.diskVaultPath;
+
+        if (vaultPath && isDesktopRuntime()) {
+          for (const dn of demoNotes) {
+            const rel = noteDiskPathMap.get(dn.id) ?? computeNoteRelPath(dn.folder, dn.title);
+            noteDiskPathMap.delete(dn.id);
+            await deleteDiskNote(vaultPath, rel).catch(() => {});
+          }
+        }
+
+        let remainingNotes = state.notes.filter((n) => !demoNoteIdSet.has(n.id));
+        if (selectLiveNotes(remainingNotes).length === 0) {
+          const blank = makeBlankNote();
+          remainingNotes = [blank, ...remainingNotes];
+          if (vaultPath && isDesktopRuntime()) {
+            const rel = await saveDiskNote(vaultPath, blank).catch(() => computeNoteRelPath(blank.folder, blank.title));
+            noteDiskPathMap.set(blank.id, rel);
+          }
+        }
+
+        let removedCanvasItems = 0;
+        const nextBoards = state.canvasBoards.map((board) => {
+          const nextNodes = board.nodes.filter((cn) => {
+            const isDemo =
+              DEMO_CANVAS_NODE_IDS.has(cn.id) ||
+              (cn.noteId ? demoNoteIdSet.has(cn.noteId) : false);
+            if (isDemo) removedCanvasItems++;
+            return !isDemo;
+          });
+          const keptIds = new Set(nextNodes.map((n) => n.id));
+          const nextEdges = board.edges.filter((ce) => {
+            const isDemo =
+              DEMO_CANVAS_EDGE_IDS.has(ce.id) || !keptIds.has(ce.from) || !keptIds.has(ce.to);
+            if (isDemo) removedCanvasItems++;
+            return !isDemo;
+          });
+          const nextName = board.id === "board_arch" && nextNodes.length === 0 ? "Main Canvas" : board.name;
+          return { ...board, name: nextName, nodes: nextNodes, edges: nextEdges, updatedAt: Date.now() };
+        });
+
+        const activeBoard =
+          nextBoards.find((b) => b.id === state.activeCanvasBoardId) ?? nextBoards[0];
+        const nextCheckpoints = state.checkpoints.filter((cp) => !demoNoteIdSet.has(cp.noteId));
+        const liveFolders = expandFolderAncestors(selectLiveNotes(remainingNotes).map((n) => n.folder));
+        const nextActiveNote =
+          remainingNotes.find((n) => n.id === state.activeNoteId && !n.trashedAt) ??
+          selectLiveNotes(remainingNotes)[0] ??
+          remainingNotes[0];
+
+        if (vaultPath && isDesktopRuntime()) {
+          await saveDiskBoards(vaultPath, nextBoards).catch(() => {});
+          if (activeBoard) {
+            await saveDiskCanvas(vaultPath, activeBoard.nodes, activeBoard.edges).catch(() => {});
+          }
+        }
+
+        set({
+          demoDataCleared: true,
+          notes: remainingNotes,
+          folders: liveFolders,
+          activeNoteId: nextActiveNote?.id ?? "",
+          checkpoints: nextCheckpoints,
+          canvasBoards: nextBoards,
+          canvasNodes: activeBoard?.nodes ?? [],
+          canvasEdges: activeBoard?.edges ?? [],
+          canvasHistoryPast: [],
+          canvasHistoryFuture: [],
+          activeTagFilter: null,
+        });
+        persistActiveWorkspaceSnapshot(get());
+        get().markDirty();
+
+        return { removedNotes: demoNotes.length, removedCanvasItems };
+      },
+
+      resetActiveWorkspaceToBlank: async () => {
+        await flushAllPendingWrites();
+        const state = get();
+        const vaultPath = state.diskVaultPath;
+        const activeWs = state.workspaces.find((w) => w.id === state.activeWorkspaceId);
+
+        if (vaultPath && isDesktopRuntime() && activeWs?.storageKind === "local-folder") {
+          for (const n of state.notes) {
+            const rel = noteDiskPathMap.get(n.id) ?? computeNoteRelPath(n.folder, n.title);
+            noteDiskPathMap.delete(n.id);
+            await deleteDiskNote(vaultPath, rel).catch(() => {});
+          }
+          for (const att of state.attachments) {
+            await deleteDiskAttachment(vaultPath, att.relPath).catch(() => {});
+          }
+        } else {
+          for (const att of state.attachments) {
+            await idbDeleteAttachment(state.activeWorkspaceId, att.relPath).catch(() => {});
+            revokeAssetUrl(state.activeWorkspaceId, att.relPath);
+          }
+        }
+
+        const blank = makeBlankNote();
+        if (vaultPath && isDesktopRuntime()) {
+          const rel = await saveDiskNote(vaultPath, blank).catch(() => computeNoteRelPath(blank.folder, blank.title));
+          noteDiskPathMap.set(blank.id, rel);
+        }
+
+        const cleanBoard = makeDefaultBoard(false);
+        const cleanCollections = makeDefaultCollections();
+
+        if (vaultPath && isDesktopRuntime()) {
+          await saveDiskBoards(vaultPath, [cleanBoard]).catch(() => {});
+          await saveDiskCanvas(vaultPath, [], []).catch(() => {});
+          await saveDiskCollections(vaultPath, cleanCollections).catch(() => {});
+        }
+
+        set({
+          demoDataCleared: true,
+          notes: [blank],
+          folders: ["Inbox"],
+          activeNoteId: blank.id,
+          checkpoints: [],
+          attachments: [],
+          canvasBoards: [cleanBoard],
+          activeCanvasBoardId: cleanBoard.id,
+          canvasNodes: [],
+          canvasEdges: [],
+          canvasHistoryPast: [],
+          canvasHistoryFuture: [],
+          savedCollections: cleanCollections,
+          activeTagFilter: null,
+        });
+        persistActiveWorkspaceSnapshot(get());
+        get().markDirty();
+      },
+
       markDirty: () => {
         set((s) => ({
           sync: {
@@ -2312,6 +2493,7 @@ export const useVaultStore = create<VaultStore>()(
       partialize: (s) => ({
         // Keep ONLY tiny global preferences in localStorage (all workspace data lives on disk or IndexedDB)
         activeWorkspaceId: s.activeWorkspaceId,
+        demoDataCleared: s.demoDataCleared,
         theme: s.theme,
         typography: s.typography,
         diskVaultPath: s.diskVaultPath,

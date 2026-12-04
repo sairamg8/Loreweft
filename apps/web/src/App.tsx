@@ -3,6 +3,7 @@ import { FileText, GitFork, LayoutGrid, Network, Paperclip } from "lucide-react"
 import { AttachmentsView } from "./components/AttachmentsView";
 import { CollectionsView } from "./components/CollectionsView";
 import { CommandPalette } from "./components/CommandPalette";
+import { GlobalSettingsModal } from "./components/GlobalSettingsModal";
 import { GraphView } from "./components/GraphView";
 import { InfiniteCanvas } from "./components/InfiniteCanvas";
 import { PageEditor } from "./components/PageEditor";
@@ -38,6 +39,7 @@ export function App() {
 
   const [paletteOpen, setPaletteOpen] = useState(false);
   const [syncModalOpen, setSyncModalOpen] = useState(false);
+  const [settingsModalOpen, setSettingsModalOpen] = useState(false);
 
   // Auto-initialize multi-workspace registry (Desktop local vaults OR Web IndexedDB)
   useEffect(() => {
@@ -67,6 +69,7 @@ export function App() {
       if (e.key === "Escape") {
         setPaletteOpen(false);
         setSyncModalOpen(false);
+        setSettingsModalOpen(false);
         return;
       }
       if (!(e.metaKey || e.ctrlKey)) return;
@@ -78,6 +81,9 @@ export function App() {
       } else if (key === "d") {
         e.preventDefault();
         openDailyNote();
+      } else if (key === ",") {
+        e.preventDefault();
+        setSettingsModalOpen((v) => !v);
       }
     };
     window.addEventListener("keydown", onKeyDown);
@@ -86,7 +92,10 @@ export function App() {
 
   return (
     <div className="app-shell">
-      <TopBar onOpenPalette={() => setPaletteOpen(true)} />
+      <TopBar
+        onOpenPalette={() => setPaletteOpen(true)}
+        onOpenSettings={() => setSettingsModalOpen(true)}
+      />
 
       <div className="workspace-body">
         {sidebarOpen && (
@@ -134,8 +143,14 @@ export function App() {
         open={paletteOpen}
         onClose={() => setPaletteOpen(false)}
         onOpenSync={() => setSyncModalOpen(true)}
+        onOpenSettings={() => setSettingsModalOpen(true)}
       />
       <SyncModal open={syncModalOpen} onClose={() => setSyncModalOpen(false)} />
+      <GlobalSettingsModal
+        open={settingsModalOpen}
+        onClose={() => setSettingsModalOpen(false)}
+        onOpenSync={() => setSyncModalOpen(true)}
+      />
     </div>
   );
 }

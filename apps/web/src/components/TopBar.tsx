@@ -9,6 +9,7 @@ import {
   PanelRight,
   Paperclip,
   Search,
+  Settings,
   Type,
 } from "lucide-react";
 import { FONT_PRESET_MAP, THEME_OPTIONS, useVaultStore } from "../store/useVaultStore";
@@ -16,6 +17,7 @@ import type { FontPreset, WorkspaceMode } from "../types/vault";
 
 interface TopBarProps {
   onOpenPalette: () => void;
+  onOpenSettings: () => void;
 }
 
 const MODES: Array<{ id: WorkspaceMode; label: string; icon: typeof FileText }> = [
@@ -26,7 +28,7 @@ const MODES: Array<{ id: WorkspaceMode; label: string; icon: typeof FileText }> 
   { id: "attachments", label: "Files", icon: Paperclip },
 ];
 
-export function TopBar({ onOpenPalette }: TopBarProps) {
+export function TopBar({ onOpenPalette, onOpenSettings }: TopBarProps) {
   const {
     workspaces,
     activeWorkspaceId,
@@ -139,6 +141,10 @@ export function TopBar({ onOpenPalette }: TopBarProps) {
         >
           <Type size={14} />
           <span style={{ fontSize: 12, fontWeight: 600 }}>Aa</span>
+        </button>
+
+        <button className="icon-btn" onClick={onOpenSettings} title="Global Settings (Ctrl/Cmd+,)">
+          <Settings size={15} />
         </button>
 
         <button className="icon-btn" onClick={toggleInspector} title="Toggle Inspector">
