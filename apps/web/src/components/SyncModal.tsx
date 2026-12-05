@@ -43,10 +43,15 @@ export function SyncModal({ open, onClose }: SyncModalProps) {
     attachments,
     gdriveAccessToken,
     vaultPassphrase,
+    autoSyncEnabled,
     sync,
+    setAutoSyncEnabled,
     configureSyncCredentials,
+    disconnectGoogleDrive,
+    removeSyncPassphrase,
     pushToGoogleDrive,
     pullFromGoogleDrive,
+    syncWithGoogleDrive,
     exportEncryptedBackup,
     importEncryptedBackup,
   } = useVaultStore();
@@ -65,6 +70,31 @@ export function SyncModal({ open, onClose }: SyncModalProps) {
   const [clientSecretInput, setClientSecretInput] = useState("");
   const [deviceFlow, setDeviceFlow] = useState<DeviceFlowStartDto | null>(null);
   const fileInputRef = useRef<HTMLInputElement>(null);
+  const passphraseRef = useRef(passphrase);
+  passphraseRef.current = passphrase;
+
+  useEffect(() => {
+    if (!open) return;
+    setPassphrase(vaultPassphrase);
+    setToken(gdriveAccessToken);
+  }, [open, vaultPassphrase, gdriveAccessToken]);
+
+  useEffect(() => {
+    if (!open) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") onClose();
+    };
+    const onBack = (e: Event) => {
+      e.preventDefault();
+      onClose();
+    };
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("loreweft:back", onBack);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("loreweft:back", onBack);
+    };
+  }, [open, onClose]);
 
   useEffect(() => {
     if (!open) {
@@ -85,6 +115,7 @@ export function SyncModal({ open, onClose }: SyncModalProps) {
     if (!open || !deviceFlow) return;
     let cancelled = false;
     let intervalMs = Math.max(3000, deviceFlow.interval * 1000);
+    let timerId: ReturnType<typeof setTimeout> | null = null;
 
     const tick = async () => {
       if (cancelled) return;
@@ -93,11 +124,16 @@ export function SyncModal({ open, onClose }: SyncModalProps) {
         if (cancelled) return;
         if (res.status === "authorized" && res.accessToken) {
           setToken(res.accessToken);
-          configureSyncCredentials(res.accessToken, passphrase);
+          configureSyncCredentials(res.accessToken, passphraseRef.current);
           setDeviceFlow(null);
           const status = await getDesktopGoogleOAuthStatus();
           setOauthStatus(status);
-          setFeedback({ ok: true, text: "Google Drive connected! You can push or pull anytime." });
+          setFeedback({ ok: true, text: "Google Drive connected! Automatic sync started." });
+          void syncWithGoogleDrive("connect").then((syncRes) => {
+            if (syncRes && !syncRes.skipped) {
+              setFeedback({ ok: syncRes.ok, text: syncRes.message });
+            }
+          });
           return;
         }
         if (res.status === "error") {
@@ -112,16 +148,16 @@ export function SyncModal({ open, onClose }: SyncModalProps) {
         // Retry silently on transient poll error
       }
       if (!cancelled) {
-        setTimeout(() => void tick(), intervalMs);
+        timerId = setTimeout(() => void tick(), intervalMs);
       }
     };
 
-    const timer = setTimeout(() => void tick(), intervalMs);
+    timerId = setTimeout(() => void tick(), intervalMs);
     return () => {
       cancelled = true;
-      clearTimeout(timer);
+      if (timerId !== null) clearTimeout(timerId);
     };
-  }, [open, deviceFlow, configureSyncCredentials, passphrase]);
+  }, [open, deviceFlow, configureSyncCredentials, syncWithGoogleDrive]);
 
   if (!open) return null;
 
@@ -150,7 +186,12 @@ export function SyncModal({ open, onClose }: SyncModalProps) {
         setToken(accessToken);
         configureSyncCredentials(accessToken, passphrase);
         await refreshOAuthStatus();
-        setFeedback({ ok: true, text: "Signed in to Google Drive. Refresh token saved locally." });
+        setFeedback({ ok: true, text: "Signed in to Google Drive! Automatic sync started." });
+        void syncWithGoogleDrive("connect").then((syncRes) => {
+          if (syncRes && !syncRes.skipped) {
+            setFeedback({ ok: syncRes.ok, text: syncRes.message });
+          }
+        });
       }
     } catch (err) {
       setFeedback({ ok: false, text: err instanceof Error ? err.message : "Google Sign-In failed" });
@@ -165,7 +206,7 @@ export function SyncModal({ open, onClose }: SyncModalProps) {
       await disconnectDesktopGoogleDrive();
       setToken("");
       setDeviceFlow(null);
-      configureSyncCredentials("", passphrase);
+      disconnectGoogleDrive();
       await refreshOAuthStatus();
       setFeedback({ ok: true, text: "Disconnected Google Drive session." });
     } catch (err) {
@@ -189,27 +230,78 @@ export function SyncModal({ open, onClose }: SyncModalProps) {
     }
   };
 
-  const saveCreds = () => {
-    configureSyncCredentials(token, passphrase);
-    setFeedback({ ok: true, text: "Sync passphrase saved in memory for this session." });
+  const saveCreds = async () => {
+    const cleanPass = passphrase.trim();
+    if (cleanPass.length > 0 && cleanPass.length < 6) {
+      setFeedback({
+        ok: false,
+        text: "Password must be at least 6 characters, or leave empty for automatic sync without password.",
+      });
+      return;
+    }
+    configureSyncCredentials(nativeRuntime ? "" : token, cleanPass);
+    const isConnected = sync.googleConnected || (!nativeRuntime && token.trim().length > 10);
+    if (isConnected && !sync.offline) {
+      setBusy(true);
+      const res = await syncWithGoogleDrive("manual");
+      setBusy(false);
+      setFeedback({ ok: res.ok, text: res.message });
+      if (nativeRuntime) void refreshOAuthStatus();
+      return;
+    }
+    setFeedback({
+      ok: true,
+      text: cleanPass.length >= 6
+        ? "Vault password saved in memory for this session."
+        : "Automatic Drive sync configured (no password).",
+    });
+  };
+
+  const handleRemovePassword = async () => {
+    setBusy(true);
+    setFeedback(null);
+    const res = await removeSyncPassphrase();
+    setBusy(false);
+    if (res.ok) {
+      setPassphrase("");
+    }
+    setFeedback({ ok: res.ok, text: res.message });
   };
 
   const handlePush = async () => {
-    configureSyncCredentials(token, passphrase);
+    const cleanPass = passphrase.trim();
+    if (cleanPass.length > 0 && cleanPass.length < 6) {
+      setFeedback({
+        ok: false,
+        text: "Password must be at least 6 characters, or leave empty for automatic sync without password.",
+      });
+      return;
+    }
+    configureSyncCredentials(nativeRuntime ? "" : token, cleanPass);
     setBusy(true);
     setFeedback(null);
     const res = await pushToGoogleDrive();
     setBusy(false);
     setFeedback({ ok: res.ok, text: res.message });
+    if (nativeRuntime) void refreshOAuthStatus();
   };
 
   const handlePull = async () => {
-    configureSyncCredentials(token, passphrase);
+    const cleanPass = passphrase.trim();
+    if (cleanPass.length > 0 && cleanPass.length < 6) {
+      setFeedback({
+        ok: false,
+        text: "Password must be at least 6 characters, or leave empty for automatic sync without password.",
+      });
+      return;
+    }
+    configureSyncCredentials(nativeRuntime ? "" : token, cleanPass);
     setBusy(true);
     setFeedback(null);
     const res = await pullFromGoogleDrive();
     setBusy(false);
     setFeedback({ ok: res.ok, text: res.message });
+    if (nativeRuntime) void refreshOAuthStatus();
   };
 
   const handleExportEncrypted = async () => {
@@ -226,7 +318,7 @@ export function SyncModal({ open, onClose }: SyncModalProps) {
       a.href = url;
       a.download = `loreweft-backup-${new Date().toISOString().slice(0, 10)}.loreweft.enc`;
       a.click();
-      URL.revokeObjectURL(url);
+      setTimeout(() => URL.revokeObjectURL(url), 10_000);
       setFeedback({ ok: true, text: "AES-256-GCM encrypted backup downloaded." });
     } catch (err) {
       setFeedback({ ok: false, text: err instanceof Error ? err.message : "Encryption failed" });
@@ -259,16 +351,17 @@ export function SyncModal({ open, onClose }: SyncModalProps) {
   return (
     <div className="lw-modal-backdrop" onClick={onClose}>
       <div className="lw-modal-card" onClick={(e) => e.stopPropagation()}>
+        <div className="lw-sheet-handle" aria-hidden="true" />
         {/* Header */}
         <div className="lw-modal-header">
-          <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 650, fontSize: 15, minWidth: 0 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 650, fontSize: "var(--text-body)", minWidth: 0 }}>
             <ShieldCheck size={18} style={{ color: "var(--accent)", flexShrink: 0 }} />
             <span style={{ overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
-              Sync &amp; E2EE Backups
+              Google Drive Sync
             </span>
           </div>
           <button className="icon-btn" onClick={onClose} aria-label="Close">
-            <X size={16} />
+            <X size={20} />
           </button>
         </div>
 
@@ -279,7 +372,7 @@ export function SyncModal({ open, onClose }: SyncModalProps) {
             borderRadius: 10,
             background: "var(--bg-surface)",
             border: "1px solid var(--border-subtle)",
-            fontSize: 12,
+            fontSize: "var(--text-meta)",
             color: "var(--text-secondary)",
             lineHeight: 1.5,
           }}
@@ -288,8 +381,29 @@ export function SyncModal({ open, onClose }: SyncModalProps) {
           <strong style={{ color: "var(--text-primary)" }}>
             {activeWs?.icon ?? "🧭"} {activeWs?.name ?? "Personal Lore"}
           </strong>{" "}
-          · {attachments.length} attachment{attachments.length === 1 ? "" : "s"} · AES-256-GCM E2EE
+          · {attachments.length} attachment{attachments.length === 1 ? "" : "s"} ·{" "}
+          {sync.passphraseConfigured || sync.remoteEncrypted
+            ? "AES-256-GCM Password Protected"
+            : "Automatic Drive Sync · No Password"}
         </div>
+
+        {/* Password Required Banner (when remote Drive snapshot is encrypted) */}
+        {sync.passphraseRequired && (
+          <div
+            style={{
+              padding: "9px 12px",
+              borderRadius: 9,
+              fontSize: "var(--text-meta)",
+              lineHeight: 1.45,
+              background: "var(--bg-surface)",
+              border: "1px solid var(--status-warn)",
+              color: "var(--status-warn)",
+            }}
+          >
+            This Drive workspace is protected with an E2EE password. Enter your password below and click{" "}
+            <strong>Save</strong> to unlock and resume automatic sync.
+          </div>
+        )}
 
         {/* Primary Feedback Banner (always visible near the top on mobile & desktop) */}
         {feedback && (
@@ -297,7 +411,7 @@ export function SyncModal({ open, onClose }: SyncModalProps) {
             style={{
               padding: "9px 12px",
               borderRadius: 9,
-              fontSize: 12,
+              fontSize: "var(--text-meta)",
               lineHeight: 1.45,
               background: "var(--bg-surface)",
               border: `1px solid ${feedback.ok ? "var(--status-ok)" : "var(--status-warn)"}`,
@@ -313,7 +427,7 @@ export function SyncModal({ open, onClose }: SyncModalProps) {
           <div className="lw-sync-card">
             <div className="lw-sync-account-row">
               <div style={{ minWidth: 0, flex: 1 }}>
-                <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 600, fontSize: 13 }}>
+                <div style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 600, fontSize: "var(--text-secondary)" }}>
                   {oauthStatus?.connected ? (
                     <>
                       <CheckCircle2 size={15} style={{ color: "var(--status-ok)", flexShrink: 0 }} />
@@ -326,7 +440,7 @@ export function SyncModal({ open, onClose }: SyncModalProps) {
                     </>
                   )}
                 </div>
-                <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                <div style={{ fontSize: "var(--text-micro)", color: "var(--text-muted)", marginTop: 2, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                   {oauthStatus?.configured
                     ? `Ready (${oauthStatus.configSource ?? "built-in"})`
                     : "OAuth client not configured"}
@@ -338,7 +452,7 @@ export function SyncModal({ open, onClose }: SyncModalProps) {
                   disabled={busy}
                   onClick={handleNativeDisconnect}
                   className="icon-btn bordered"
-                  style={{ height: 34, padding: "0 12px", fontSize: 12, flexShrink: 0 }}
+                  style={{ height: 34, padding: "0 12px", fontSize: "var(--text-meta)", flexShrink: 0 }}
                 >
                   <LogOut size={13} /> Disconnect
                 </button>
@@ -350,7 +464,7 @@ export function SyncModal({ open, onClose }: SyncModalProps) {
                   style={{
                     height: 34,
                     padding: "0 14px",
-                    fontSize: 12.5,
+                    fontSize: "var(--text-secondary)",
                     flexShrink: 0,
                     opacity: !oauthStatus?.configured || sync.offline ? 0.5 : 1,
                   }}
@@ -372,14 +486,14 @@ export function SyncModal({ open, onClose }: SyncModalProps) {
                   gap: 8,
                 }}
               >
-                <div style={{ fontSize: 12, fontWeight: 600, color: "var(--text-primary)" }}>
+                <div style={{ fontSize: "var(--text-meta)", fontWeight: 600, color: "var(--text-primary)" }}>
                   Enter this code on Google to link Drive:
                 </div>
                 <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
                   <code
                     style={{
                       fontFamily: "var(--font-mono)",
-                      fontSize: 18,
+                      fontSize: "var(--text-title)",
                       fontWeight: 700,
                       letterSpacing: "0.08em",
                       color: "var(--accent)",
@@ -391,7 +505,7 @@ export function SyncModal({ open, onClose }: SyncModalProps) {
                     <button
                       type="button"
                       className="icon-btn bordered"
-                      style={{ height: 30, fontSize: 11.5 }}
+                      style={{ height: 30, fontSize: "var(--text-meta)" }}
                       onClick={() => {
                         copyTextWithNativeFallback(deviceFlow.userCode);
                         setFeedback({ ok: true, text: `Copied code ${deviceFlow.userCode}` });
@@ -402,14 +516,14 @@ export function SyncModal({ open, onClose }: SyncModalProps) {
                     <button
                       type="button"
                       className="icon-btn bordered active"
-                      style={{ height: 30, fontSize: 11.5 }}
+                      style={{ height: 30, fontSize: "var(--text-meta)" }}
                       onClick={() => openAndroidExternalUrl(deviceFlow.verificationUrl)}
                     >
                       <ExternalLink size={12} /> Open Page
                     </button>
                   </div>
                 </div>
-                <div style={{ fontSize: 11, color: "var(--text-secondary)" }}>
+                <div style={{ fontSize: "var(--text-micro)", color: "var(--text-secondary)" }}>
                   Waiting for approval in browser… this updates automatically once confirmed.
                 </div>
               </div>
@@ -424,7 +538,7 @@ export function SyncModal({ open, onClose }: SyncModalProps) {
                   onChange={(e) => setClientIdInput(e.target.value)}
                   placeholder="OAuth Client ID (.apps.googleusercontent.com)"
                   className="lw-input"
-                  style={{ fontFamily: "var(--font-mono)", fontSize: 11.5 }}
+                  style={{ fontFamily: "var(--font-mono)", fontSize: "var(--text-meta)" }}
                 />
                 <input
                   type="password"
@@ -432,7 +546,7 @@ export function SyncModal({ open, onClose }: SyncModalProps) {
                   onChange={(e) => setClientSecretInput(e.target.value)}
                   placeholder="Client Secret (optional)"
                   className="lw-input"
-                  style={{ fontFamily: "var(--font-mono)", fontSize: 11.5 }}
+                  style={{ fontFamily: "var(--font-mono)", fontSize: "var(--text-meta)" }}
                 />
                 <button
                   disabled={busy}
@@ -454,7 +568,7 @@ export function SyncModal({ open, onClose }: SyncModalProps) {
                   border: "none",
                   padding: 0,
                   color: "var(--text-muted)",
-                  fontSize: 11,
+                  fontSize: "var(--text-micro)",
                   cursor: "pointer",
                   justifySelf: "start",
                 }}
@@ -465,29 +579,78 @@ export function SyncModal({ open, onClose }: SyncModalProps) {
           </div>
         )}
 
-        {/* Passphrase & Web Token */}
+        {/* Auto-Sync & Optional Password */}
         <div style={{ display: "grid", gap: 10 }}>
-          <label style={{ display: "grid", gap: 5, fontSize: 12 }}>
+          <label
+            style={{
+              display: "flex",
+              alignItems: "center",
+              justifyContent: "space-between",
+              gap: 10,
+              padding: "9px 12px",
+              borderRadius: 10,
+              background: "var(--bg-surface)",
+              border: "1px solid var(--border-subtle)",
+              fontSize: "var(--text-meta)",
+              cursor: "pointer",
+            }}
+          >
+            <div style={{ display: "grid", gap: 2 }}>
+              <span style={{ fontWeight: 600, color: "var(--text-primary)" }}>
+                Automatic Sync &amp; Push
+              </span>
+              <span style={{ fontSize: "var(--text-micro)", color: "var(--text-muted)" }}>
+                Automatically syncs on startup, resume &amp; pushes edits after 3s
+              </span>
+            </div>
+            <input
+              type="checkbox"
+              checked={autoSyncEnabled}
+              onChange={(e) => setAutoSyncEnabled(e.target.checked)}
+              style={{ accentColor: "var(--accent)", width: 16, height: 16, flexShrink: 0 }}
+            />
+          </label>
+
+          <label style={{ display: "grid", gap: 5, fontSize: "var(--text-meta)" }}>
             <span style={{ color: "var(--text-secondary)", fontWeight: 500, display: "flex", alignItems: "center", gap: 5 }}>
-              <Lock size={12} /> Vault E2EE Passphrase (min 6 chars)
+              <Lock size={12} /> Optional Vault Password (E2EE, min 6 chars)
             </span>
             <div style={{ display: "flex", gap: 8 }}>
               <input
                 type="password"
                 value={passphrase}
                 onChange={(e) => setPassphrase(e.target.value)}
-                placeholder="Enter encryption passphrase"
+                placeholder="Leave empty for automatic sync without password"
                 className="lw-input"
                 style={{ flex: 1 }}
               />
-              <button onClick={saveCreds} className="icon-btn bordered" style={{ height: 36, padding: "0 12px", flexShrink: 0 }}>
+              <button
+                disabled={busy}
+                onClick={() => void saveCreds()}
+                className="icon-btn bordered"
+                style={{ height: 36, padding: "0 12px", flexShrink: 0 }}
+              >
                 Save
               </button>
+              {sync.passphraseConfigured && (
+                <button
+                  type="button"
+                  disabled={busy || sync.offline}
+                  onClick={() => void handleRemovePassword()}
+                  className="icon-btn bordered"
+                  style={{ height: 36, padding: "0 10px", flexShrink: 0, color: "var(--status-warn)" }}
+                >
+                  Remove Password
+                </button>
+              )}
             </div>
+            <span style={{ fontSize: "var(--text-micro)", color: "var(--text-muted)" }}>
+              Sync works automatically without a password. Set a password only if you want client-side AES-256-GCM encryption on Google Drive.
+            </span>
           </label>
 
           {!nativeRuntime && (
-            <label style={{ display: "grid", gap: 5, fontSize: 12 }}>
+            <label style={{ display: "grid", gap: 5, fontSize: "var(--text-meta)" }}>
               <span style={{ color: "var(--text-secondary)", fontWeight: 500 }}>
                 Google Drive OAuth Access Token
               </span>
@@ -497,7 +660,7 @@ export function SyncModal({ open, onClose }: SyncModalProps) {
                 onChange={(e) => setToken(e.target.value)}
                 placeholder="ya29.a0..."
                 className="lw-input"
-                style={{ fontFamily: "var(--font-mono)", fontSize: 12 }}
+                style={{ fontFamily: "var(--font-mono)", fontSize: "var(--text-meta)" }}
               />
             </label>
           )}
@@ -517,7 +680,7 @@ export function SyncModal({ open, onClose }: SyncModalProps) {
             disabled={busy || sync.offline}
             onClick={handlePull}
             className="icon-btn bordered"
-            style={{ height: 38, width: "100%", fontWeight: 500, fontSize: 13 }}
+            style={{ height: 38, width: "100%", fontWeight: 500, fontSize: "var(--text-secondary)" }}
           >
             <CloudDownload size={15} /> Pull from Drive
           </button>
@@ -525,7 +688,7 @@ export function SyncModal({ open, onClose }: SyncModalProps) {
 
         {/* Zero-Knowledge Offline Backup */}
         <div style={{ borderTop: "1px solid var(--border-subtle)", paddingTop: 12, display: "grid", gap: 8 }}>
-          <div style={{ fontSize: 11.5, fontWeight: 600, color: "var(--text-secondary)" }}>
+          <div style={{ fontSize: "var(--text-meta)", fontWeight: 600, color: "var(--text-secondary)" }}>
             Offline Encrypted Backup (.loreweft.enc)
           </div>
           <div className="lw-btn-grid-2">
@@ -533,7 +696,7 @@ export function SyncModal({ open, onClose }: SyncModalProps) {
               disabled={busy}
               onClick={handleExportEncrypted}
               className="icon-btn bordered"
-              style={{ height: 36, width: "100%", fontSize: 12.5 }}
+              style={{ height: 36, width: "100%", fontSize: "var(--text-secondary)" }}
             >
               <Download size={14} /> Export Encrypted
             </button>
@@ -541,7 +704,7 @@ export function SyncModal({ open, onClose }: SyncModalProps) {
               disabled={busy}
               onClick={() => fileInputRef.current?.click()}
               className="icon-btn bordered"
-              style={{ height: 36, width: "100%", fontSize: 12.5 }}
+              style={{ height: 36, width: "100%", fontSize: "var(--text-secondary)" }}
             >
               <Upload size={14} /> Import Encrypted
             </button>

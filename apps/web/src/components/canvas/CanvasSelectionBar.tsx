@@ -14,6 +14,7 @@ import {
   FileUp,
   Group,
   Lock,
+  Pencil,
   Trash2,
   Ungroup,
   Unlock,
@@ -28,6 +29,14 @@ import type {
 import type { AlignMode } from "./canvasGeometry";
 import { CANVAS_PALETTE } from "./CanvasToolDock";
 
+function tintColor(val: string, pct: number, hexAlpha: string): string {
+  if (val === "var(--bg-surface)") return val;
+  if (val.startsWith("var(")) {
+    return `color-mix(in srgb, ${val} ${pct}%, transparent)`;
+  }
+  return `${val}${hexAlpha}`;
+}
+
 interface CanvasSelectionBarProps {
   selectedNodes: CanvasNode[];
   selectedEdge: CanvasEdge | null;
@@ -40,6 +49,7 @@ interface CanvasSelectionBarProps {
   onDuplicate: () => void;
   onDelete: () => void;
   onPromoteSticky: (nodeId: string) => void;
+  onEditText?: (nodeId: string) => void;
   onPatchEdge: (edgeId: string, patch: Partial<CanvasEdge>) => void;
   onFlipEdge: (edgeId: string) => void;
   onDeleteEdge: (edgeId: string) => void;
@@ -60,19 +70,21 @@ export function CanvasSelectionBar({
   onDuplicate,
   onDelete,
   onPromoteSticky,
+  onEditText,
   onPatchEdge,
   onFlipEdge,
   onDeleteEdge,
 }: CanvasSelectionBarProps) {
   if (selectedNodes.length === 0 && !selectedEdge) return null;
+  const barTop = typeof window !== "undefined" && window.innerWidth <= 768 ? 106 : 62;
 
   if (selectedEdge && selectedNodes.length === 0) {
     return (
       <div
-        className="canvas-toolbar"
+        className="canvas-toolbar canvas-selection-bar"
         style={{
           position: "absolute",
-          top: 62,
+          top: barTop,
           left: "50%",
           transform: "translateX(-50%)",
           zIndex: 28,
@@ -85,14 +97,14 @@ export function CanvasSelectionBar({
           background: "var(--bg-elevated)",
           border: "1px solid var(--border-subtle)",
           boxShadow: "var(--shadow-lg)",
-          fontSize: 12,
+          fontSize: "var(--text-meta)",
         }}
       >
         {(["curve", "elbowed", "straight"] as ConnectorRouting[]).map((r) => (
           <button
             key={r}
             className={`icon-btn bordered ${(selectedEdge.routing ?? "curve") === r ? "active" : ""}`}
-            style={{ height: 26, fontSize: 11, textTransform: "capitalize" }}
+            style={{ height: 26, fontSize: "var(--text-micro)", textTransform: "capitalize" }}
             onClick={() => onPatchEdge(selectedEdge.id, { routing: r })}
           >
             {r}
@@ -110,7 +122,7 @@ export function CanvasSelectionBar({
             borderRadius: 6,
             border: "1px solid var(--border-subtle)",
             background: "var(--bg-surface)",
-            fontSize: 11,
+            fontSize: "var(--text-micro)",
             padding: "0 6px",
           }}
         >
@@ -131,7 +143,7 @@ export function CanvasSelectionBar({
 
         <button
           className={`icon-btn bordered ${selectedEdge.strokeStyle === "dashed" ? "active" : ""}`}
-          style={{ height: 26, fontSize: 11 }}
+          style={{ height: 26, fontSize: "var(--text-micro)" }}
           onClick={() =>
             onPatchEdge(selectedEdge.id, {
               strokeStyle: selectedEdge.strokeStyle === "dashed" ? "solid" : "dashed",
@@ -153,7 +165,7 @@ export function CanvasSelectionBar({
             borderRadius: 6,
             border: "1px solid var(--border-subtle)",
             background: "var(--bg-surface)",
-            fontSize: 11.5,
+            fontSize: "var(--text-meta)",
             outline: "none",
           }}
         />
@@ -176,10 +188,10 @@ export function CanvasSelectionBar({
 
   return (
     <div
-      className="canvas-toolbar"
+      className="canvas-toolbar canvas-selection-bar"
       style={{
         position: "absolute",
-        top: 62,
+        top: barTop,
         left: "50%",
         transform: "translateX(-50%)",
         zIndex: 28,
@@ -192,27 +204,27 @@ export function CanvasSelectionBar({
         background: "var(--bg-elevated)",
         border: "1px solid var(--border-subtle)",
         boxShadow: "var(--shadow-lg)",
-        fontSize: 12,
+        fontSize: "var(--text-meta)",
         maxWidth: "calc(100vw - 32px)",
       }}
     >
       {/* Shape / Color Controls */}
       {(first.type === "shape" || first.type === "frame" || first.type === "sticky") && (
-        <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
+        <div style={{ display: "flex", alignItems: "center", gap: 6 }}>
           {CANVAS_PALETTE.slice(0, 6).map((c) => (
             <button
               key={c.value}
               onClick={() =>
                 onPatchNodes(
                   first.type === "shape"
-                    ? { strokeColor: c.value, fillColor: c.value === "var(--bg-surface)" ? c.value : `${c.value}24` }
-                    : { fillColor: c.value === "var(--bg-surface)" ? c.value : `${c.value}1e` }
+                    ? { strokeColor: c.value, fillColor: tintColor(c.value, 14, "24") }
+                    : { fillColor: tintColor(c.value, 12, "1e") }
                 )
               }
               title={`Color: ${c.label}`}
               style={{
-                width: 17,
-                height: 17,
+                width: 24,
+                height: 24,
                 borderRadius: "50%",
                 background: c.value,
                 border: "1px solid var(--border-strong)",
@@ -233,7 +245,7 @@ export function CanvasSelectionBar({
               borderRadius: 6,
               border: "1px solid var(--border-subtle)",
               background: "var(--bg-surface)",
-              fontSize: 11,
+              fontSize: "var(--text-micro)",
               padding: "0 6px",
             }}
           >
@@ -245,7 +257,7 @@ export function CanvasSelectionBar({
           </select>
           <button
             className={`icon-btn bordered ${first.renderStyle === "scribbled" ? "active" : ""}`}
-            style={{ height: 26, fontSize: 11 }}
+            style={{ height: 26, fontSize: "var(--text-micro)" }}
             onClick={() =>
               onPatchNodes({
                 renderStyle: first.renderStyle === "scribbled" ? "general" : "scribbled",
@@ -256,7 +268,7 @@ export function CanvasSelectionBar({
           </button>
           <button
             className={`icon-btn bordered ${first.strokeStyle === "dashed" ? "active" : ""}`}
-            style={{ height: 26, fontSize: 11 }}
+            style={{ height: 26, fontSize: "var(--text-micro)" }}
             onClick={() =>
               onPatchNodes({
                 strokeStyle: first.strokeStyle === "dashed" ? "solid" : "dashed",
@@ -268,10 +280,23 @@ export function CanvasSelectionBar({
         </>
       )}
 
+      {selectedNodes.length === 1 &&
+        onEditText &&
+        (first.type === "shape" || first.type === "text" || first.type === "frame") && (
+          <button
+            className="icon-btn bordered"
+            style={{ fontSize: "var(--text-micro)" }}
+            onClick={() => onEditText(first.id)}
+            title="Edit text"
+          >
+            <Pencil size={12} /> Edit Text
+          </button>
+        )}
+
       {selectedNodes.length === 1 && first.type === "sticky" && (
         <button
           className="icon-btn bordered"
-          style={{ height: 26, fontSize: 11, color: "var(--accent)" }}
+          style={{ fontSize: "var(--text-micro)", color: "var(--accent)" }}
           onClick={() => onPromoteSticky(first.id)}
           title="Promote Sticky Card into a real local .md Vault Note"
         >

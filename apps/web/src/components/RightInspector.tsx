@@ -1,5 +1,5 @@
 import { useState } from "react";
-import { ArrowUpRight, BookmarkPlus, History, Info, Link2, ListTree, RotateCcw } from "lucide-react";
+import { ArrowUpRight, BookmarkPlus, History, Info, Link2, ListTree, RotateCcw, Trash2 } from "lucide-react";
 import { extractHeadings, extractWikilinks, formatRelativeTime } from "../lib/markdown";
 import { useVaultStore } from "../store/useVaultStore";
 
@@ -11,12 +11,19 @@ export function RightInspector() {
     checkpoints,
     activeNoteId,
     setActiveNote,
+    setInspectorOpen,
     saveCheckpoint,
     restoreCheckpoint,
+    deleteCheckpoint,
     createNote,
   } = useVaultStore();
 
   const [tab, setTab] = useState<InspectorTab>("info");
+  const [confirmRestoreId, setConfirmRestoreId] = useState<string | null>(null);
+
+  const closeOnMobile = () => {
+    if (window.innerWidth <= 900) setInspectorOpen(false);
+  };
 
   const activeNotes = notes.filter((n) => !n.trashedAt);
   const note = activeNotes.find((n) => n.id === activeNoteId) ?? activeNotes[0];
@@ -47,15 +54,17 @@ export function RightInspector() {
   const chars = note.body.length;
   const readMins = Math.max(1, Math.ceil(words / 220));
 
-  const scrollToHeading = (headingText: string) => {
+  const scrollToHeading = (headingText: string, occurrenceIdx: number) => {
     const els = Array.from(
       document.querySelectorAll(
-        ".affine-prosemirror h1, .affine-prosemirror h2, .affine-prosemirror h3, .affine-prosemirror h4"
+        ".affine-prosemirror h1, .affine-prosemirror h2, .affine-prosemirror h3, .affine-prosemirror h4, .affine-prosemirror h5, .affine-prosemirror h6"
       )
     );
-    const match = els.find((el) => el.textContent?.trim().toLowerCase() === headingText.toLowerCase());
+    const matches = els.filter((el) => el.textContent?.trim().toLowerCase() === headingText.toLowerCase());
+    const match = matches[occurrenceIdx] ?? matches[0];
     if (match) {
       match.scrollIntoView({ behavior: "smooth", block: "center" });
+      closeOnMobile();
     }
   };
 
@@ -82,7 +91,7 @@ export function RightInspector() {
             key={id}
             onClick={() => setTab(id)}
             className={`icon-btn ${tab === id ? "active" : ""}`}
-            style={{ flex: 1, height: 28, fontSize: 11.5 }}
+            style={{ flex: 1, height: 28, fontSize: "var(--text-meta)" }}
           >
             <Icon size={13} />
             <span>{label}</span>
@@ -98,7 +107,7 @@ export function RightInspector() {
           display: "grid",
           gap: 20,
           alignContent: "start",
-          fontSize: 12,
+          fontSize: "var(--text-meta)",
         }}
       >
         {tab === "info" && (
@@ -117,16 +126,16 @@ export function RightInspector() {
               }}
             >
               <div>
-                <div style={{ fontWeight: 700, fontSize: 14, fontFamily: "var(--font-mono)" }}>{words}</div>
-                <div style={{ fontSize: 10, color: "var(--text-muted)" }}>Words</div>
+                <div className="lw-tabular" style={{ fontWeight: 700, fontSize: "var(--text-secondary)", fontFamily: "var(--font-mono)" }}>{words}</div>
+                <div style={{ fontSize: "var(--text-micro)", color: "var(--text-muted)" }}>Words</div>
               </div>
               <div>
-                <div style={{ fontWeight: 700, fontSize: 14, fontFamily: "var(--font-mono)" }}>{chars}</div>
-                <div style={{ fontSize: 10, color: "var(--text-muted)" }}>Chars</div>
+                <div className="lw-tabular" style={{ fontWeight: 700, fontSize: "var(--text-secondary)", fontFamily: "var(--font-mono)" }}>{chars}</div>
+                <div style={{ fontSize: "var(--text-micro)", color: "var(--text-muted)" }}>Chars</div>
               </div>
               <div>
-                <div style={{ fontWeight: 700, fontSize: 14, fontFamily: "var(--font-mono)" }}>{readMins}m</div>
-                <div style={{ fontSize: 10, color: "var(--text-muted)" }}>Read</div>
+                <div className="lw-tabular" style={{ fontWeight: 700, fontSize: "var(--text-secondary)", fontFamily: "var(--font-mono)" }}>{readMins}m</div>
+                <div style={{ fontSize: "var(--text-micro)", color: "var(--text-muted)" }}>Read</div>
               </div>
             </div>
 
@@ -134,7 +143,7 @@ export function RightInspector() {
             <div>
               <div
                 style={{
-                  fontSize: 11,
+                  fontSize: "var(--text-micro)",
                   fontWeight: 600,
                   textTransform: "uppercase",
                   letterSpacing: "0.05em",
@@ -151,18 +160,22 @@ export function RightInspector() {
                   {backlinks.map((b) => (
                     <button
                       key={b.id}
-                      onClick={() => setActiveNote(b.id, true)}
+                      onClick={() => {
+                        setActiveNote(b.id, true);
+                        closeOnMobile();
+                      }}
                       style={{
                         textAlign: "left",
-                        padding: "8px 10px",
+                        padding: "10px 10px",
+                        minHeight: 44,
                         borderRadius: 8,
                         border: "1px solid var(--border-subtle)",
                         background: "var(--bg-surface)",
                         cursor: "pointer",
                       }}
                     >
-                      <div style={{ fontWeight: 500, color: "var(--text-primary)" }}>{b.title}</div>
-                      <div style={{ fontSize: 11, color: "var(--text-muted)", marginTop: 2 }}>
+                      <div style={{ fontWeight: 500, color: "var(--text-primary)", overflowWrap: "anywhere" }}>{b.title}</div>
+                      <div style={{ fontSize: "var(--text-micro)", color: "var(--text-muted)", marginTop: 2 }}>
                         {b.folder} · {formatRelativeTime(b.updatedAt)}
                       </div>
                     </button>
@@ -175,7 +188,7 @@ export function RightInspector() {
             <div>
               <div
                 style={{
-                  fontSize: 11,
+                  fontSize: "var(--text-micro)",
                   fontWeight: 600,
                   textTransform: "uppercase",
                   letterSpacing: "0.05em",
@@ -192,28 +205,31 @@ export function RightInspector() {
               ) : (
                 <div style={{ display: "grid", gap: 5 }}>
                   {outgoingTargets.map((target) => {
+                    const cleanTarget = target.split("#")[0].trim();
                     const matched = activeNotes.find(
-                      (n) => n.title.toLowerCase() === target.toLowerCase()
+                      (n) => n.title.toLowerCase() === cleanTarget.toLowerCase()
                     );
                     return (
                       <button
                         key={target}
                         onClick={() => {
                           if (matched) setActiveNote(matched.id, true);
-                          else createNote("Projects", target, true);
+                          else createNote(note.folder || "Inbox", cleanTarget, true);
+                          closeOnMobile();
                         }}
                         style={{
                           display: "flex",
                           alignItems: "center",
                           justifyContent: "space-between",
                           gap: 6,
-                          padding: "6px 9px",
+                          minHeight: 40,
+                          padding: "7px 9px",
                           borderRadius: 7,
                           border: "1px solid var(--border-subtle)",
                           background: "var(--bg-surface)",
                           color: matched ? "var(--link)" : "var(--text-muted)",
                           cursor: "pointer",
-                          fontSize: 12,
+                          fontSize: "var(--text-meta)",
                         }}
                       >
                         <span style={{ display: "flex", alignItems: "center", gap: 5, minWidth: 0 }}>
@@ -235,7 +251,7 @@ export function RightInspector() {
               <div>
                 <div
                   style={{
-                    fontSize: 11,
+                    fontSize: "var(--text-micro)",
                     fontWeight: 600,
                     textTransform: "uppercase",
                     letterSpacing: "0.05em",
@@ -249,16 +265,21 @@ export function RightInspector() {
                   {unlinkedMentions.map((u) => (
                     <button
                       key={u.id}
-                      onClick={() => setActiveNote(u.id, true)}
+                      onClick={() => {
+                        setActiveNote(u.id, true);
+                        closeOnMobile();
+                      }}
                       style={{
                         textAlign: "left",
-                        padding: "6px 9px",
+                        minHeight: 40,
+                        padding: "7px 9px",
                         borderRadius: 7,
                         border: "1px dashed var(--border-subtle)",
                         background: "transparent",
                         color: "var(--text-secondary)",
                         cursor: "pointer",
-                        fontSize: 11.5,
+                        fontSize: "var(--text-meta)",
+                        overflowWrap: "anywhere",
                       }}
                     >
                       {u.title}
@@ -274,7 +295,7 @@ export function RightInspector() {
           <div>
             <div
               style={{
-                fontSize: 11,
+                fontSize: "var(--text-micro)",
                 fontWeight: 600,
                 textTransform: "uppercase",
                 letterSpacing: "0.05em",
@@ -288,27 +309,33 @@ export function RightInspector() {
               <div style={{ color: "var(--text-muted)", fontStyle: "italic" }}>No headings yet</div>
             ) : (
               <div style={{ display: "grid", gap: 2 }}>
-                {headings.map((h) => (
-                  <button
-                    key={h.lineIndex}
-                    onClick={() => scrollToHeading(h.text)}
-                    style={{
-                      textAlign: "left",
-                      padding: "5px 6px",
-                      paddingLeft: 6 + (h.level - 1) * 10,
-                      border: "none",
-                      borderRadius: 6,
-                      background: "transparent",
-                      color: "var(--text-secondary)",
-                      cursor: "pointer",
-                      overflow: "hidden",
-                      textOverflow: "ellipsis",
-                      whiteSpace: "nowrap",
-                    }}
-                  >
-                    {h.text}
-                  </button>
-                ))}
+                {headings.map((h, idx) => {
+                  const occ = headings
+                    .slice(0, idx)
+                    .filter((prev) => prev.text.toLowerCase() === h.text.toLowerCase()).length;
+                  return (
+                    <button
+                      key={h.lineIndex}
+                      onClick={() => scrollToHeading(h.text, occ)}
+                      style={{
+                        textAlign: "left",
+                        minHeight: 38,
+                        padding: "6px 6px",
+                        paddingLeft: 6 + (h.level - 1) * 10,
+                        border: "none",
+                        borderRadius: 6,
+                        background: "transparent",
+                        color: "var(--text-secondary)",
+                        cursor: "pointer",
+                        overflow: "hidden",
+                        textOverflow: "ellipsis",
+                        whiteSpace: "nowrap",
+                      }}
+                    >
+                      {h.text}
+                    </button>
+                  );
+                })}
               </div>
             )}
           </div>
@@ -326,7 +353,7 @@ export function RightInspector() {
             >
               <span
                 style={{
-                  fontSize: 11,
+                  fontSize: "var(--text-micro)",
                   fontWeight: 600,
                   textTransform: "uppercase",
                   letterSpacing: "0.05em",
@@ -337,14 +364,14 @@ export function RightInspector() {
               </span>
               <button
                 className="icon-btn bordered"
-                style={{ height: 24, fontSize: 11, padding: "0 7px" }}
+                style={{ height: 24, fontSize: "var(--text-micro)", padding: "0 7px" }}
                 onClick={() => saveCheckpoint(note.id)}
                 title="Save local snapshot of this note"
               >
                 <BookmarkPlus size={12} /> Save
               </button>
             </div>
-            <div style={{ display: "grid", gap: 6, fontSize: 11, color: "var(--text-secondary)" }}>
+            <div style={{ display: "grid", gap: 6, fontSize: "var(--text-micro)", color: "var(--text-secondary)" }}>
               <div
                 style={{
                   padding: "7px 9px",
@@ -365,36 +392,73 @@ export function RightInspector() {
                     padding: "7px 9px",
                     borderRadius: 8,
                     border: "1px solid var(--border-subtle)",
-                    display: "flex",
-                    alignItems: "center",
-                    justifyContent: "space-between",
+                    display: "grid",
                     gap: 6,
                   }}
                 >
-                  <div style={{ minWidth: 0 }}>
-                    <div
-                      style={{
-                        fontWeight: 500,
-                        color: "var(--text-primary)",
-                        overflow: "hidden",
-                        textOverflow: "ellipsis",
-                        whiteSpace: "nowrap",
-                      }}
-                    >
-                      {cp.label}
+                  <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+                    <div style={{ minWidth: 0 }}>
+                      <div
+                        style={{
+                          fontWeight: 500,
+                          color: "var(--text-primary)",
+                          overflow: "hidden",
+                          textOverflow: "ellipsis",
+                          whiteSpace: "nowrap",
+                        }}
+                      >
+                        {cp.label}
+                      </div>
+                      <div style={{ fontSize: "var(--text-micro)", color: "var(--text-muted)" }}>
+                        {formatRelativeTime(cp.createdAt)}
+                      </div>
                     </div>
-                    <div style={{ fontSize: 10, color: "var(--text-muted)" }}>
-                      {formatRelativeTime(cp.createdAt)}
+                    <div style={{ display: "flex", alignItems: "center", gap: 4, flexShrink: 0 }}>
+                      <button
+                        className="icon-btn"
+                        style={{ padding: 4 }}
+                        onClick={() => setConfirmRestoreId(confirmRestoreId === cp.id ? null : cp.id)}
+                        title="Restore this snapshot"
+                        aria-label={`Restore ${cp.label}`}
+                      >
+                        <RotateCcw size={13} />
+                      </button>
+                      <button
+                        className="icon-btn"
+                        style={{ padding: 4, color: "var(--text-muted)" }}
+                        onClick={() => deleteCheckpoint(cp.id)}
+                        title="Delete snapshot"
+                        aria-label={`Delete ${cp.label}`}
+                      >
+                        <Trash2 size={13} />
+                      </button>
                     </div>
                   </div>
-                  <button
-                    className="icon-btn"
-                    style={{ height: 22, padding: "0 5px" }}
-                    onClick={() => restoreCheckpoint(cp.id)}
-                    title="Restore this snapshot"
-                  >
-                    <RotateCcw size={12} />
-                  </button>
+                  {confirmRestoreId === cp.id && (
+                    <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6, paddingTop: 4, borderTop: "1px solid var(--border-subtle)" }}>
+                      <span style={{ fontSize: "var(--text-micro)", color: "var(--text-secondary)" }}>Replace current text?</span>
+                      <div style={{ display: "flex", gap: 4 }}>
+                        <button
+                          className="icon-btn bordered"
+                          style={{ padding: "2px 6px", fontSize: "var(--text-micro)" }}
+                          onClick={() => setConfirmRestoreId(null)}
+                        >
+                          Cancel
+                        </button>
+                        <button
+                          className="icon-btn bordered active"
+                          style={{ padding: "2px 8px", fontSize: "var(--text-micro)", fontWeight: 600 }}
+                          onClick={() => {
+                            saveCheckpoint(note.id, "Before restore");
+                            restoreCheckpoint(cp.id);
+                            setConfirmRestoreId(null);
+                          }}
+                        >
+                          Restore
+                        </button>
+                      </div>
+                    </div>
+                  )}
                 </div>
               ))}
             </div>

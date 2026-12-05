@@ -13,17 +13,40 @@ pub fn extract_wikilinks(markdown: &str) -> Vec<WikiLink> {
     let bytes = markdown.as_bytes();
     let mut links = Vec::new();
     let mut i = 0;
-    let mut in_fenced_code = false;
+    let mut fence_char: Option<(u8, usize)> = None;
     let mut in_inline_code = false;
 
     while i < bytes.len() {
-        // Toggle fenced code blocks at start of line or anywhere ``` appears
-        if i + 2 < bytes.len() && bytes[i] == b'`' && bytes[i + 1] == b'`' && bytes[i + 2] == b'`' {
-            in_fenced_code = !in_fenced_code;
-            i += 3;
-            continue;
+        let at_line_start = i == 0 || bytes[i - 1] == b'\n';
+        if at_line_start && !in_inline_code {
+            let mut j = i;
+            let mut spaces = 0;
+            while j < bytes.len() && bytes[j] == b' ' && spaces < 3 {
+                j += 1;
+                spaces += 1;
+            }
+            if j < bytes.len() && (bytes[j] == b'`' || bytes[j] == b'~') {
+                let ch = bytes[j];
+                let mut run = 0;
+                while j + run < bytes.len() && bytes[j + run] == ch {
+                    run += 1;
+                }
+                if run >= 3 {
+                    if let Some((fch, flen)) = fence_char {
+                        if fch == ch && run >= flen && !markdown[j + run..].split('\n').next().unwrap_or("").chars().any(|c| !c.is_whitespace()) {
+                            fence_char = None;
+                        }
+                    } else if ch == b'~' || !markdown[j + run..].split('\n').next().unwrap_or("").contains('`') {
+                        fence_char = Some((ch, run));
+                    }
+                    while i < bytes.len() && bytes[i] != b'\n' {
+                        i += 1;
+                    }
+                    continue;
+                }
+            }
         }
-        if in_fenced_code {
+        if fence_char.is_some() {
             i += 1;
             continue;
         }
@@ -48,6 +71,10 @@ pub fn extract_wikilinks(markdown: &str) -> Vec<WikiLink> {
             let start = if is_embed { i + 3 } else { i + 2 };
             if let Some(rel_end) = markdown[start..].find("]]") {
                 let inner = &markdown[start..start + rel_end];
+                if let Some(nested_open) = inner.rfind("[[") {
+                    i = start + nested_open;
+                    continue;
+                }
                 if !inner.is_empty() && !inner.contains('\n') {
                     let (left, alias) = match inner.split_once('|') {
                         Some((l, a)) => (l.trim(), Some(a.trim().to_string())),

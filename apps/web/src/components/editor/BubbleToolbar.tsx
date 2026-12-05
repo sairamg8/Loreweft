@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { Editor } from "@tiptap/react";
 import {
   Bold,
@@ -32,6 +32,16 @@ export function BubbleToolbar({ editor }: BubbleToolbarProps) {
   const [linkUrl, setLinkUrl] = useState("");
   const [colorOpen, setColorOpen] = useState(false);
   const [, setTick] = useState(0);
+  const linkOpenRef = useRef(false);
+  linkOpenRef.current = linkOpen;
+  const blurTimerRef = useRef<ReturnType<typeof setTimeout> | null>(null);
+
+  useEffect(() => {
+    if (linkOpen && blurTimerRef.current) {
+      clearTimeout(blurTimerRef.current);
+      blurTimerRef.current = null;
+    }
+  }, [linkOpen]);
 
   useEffect(() => {
     const update = () => {
@@ -42,7 +52,7 @@ export function BubbleToolbar({ editor }: BubbleToolbarProps) {
         setColorOpen(false);
         return;
       }
-      if (!editor.isFocused && !linkOpen) {
+      if (!editor.isFocused && !linkOpenRef.current) {
         setCoords(null);
         return;
       }
@@ -52,7 +62,7 @@ export function BubbleToolbar({ editor }: BubbleToolbarProps) {
         const centerX = (start.left + end.right) / 2;
         const halfWidth = 175;
         setCoords({
-          top: Math.max(54, start.top - 48),
+          top: Math.max(62, start.top - 48),
           left: Math.max(halfWidth + 8, Math.min(window.innerWidth - halfWidth - 8, centerX)),
         });
         setTick((t) => t + 1);
@@ -62,23 +72,33 @@ export function BubbleToolbar({ editor }: BubbleToolbarProps) {
     };
 
     const handleBlur = () => {
-      setTimeout(() => {
-        if (!linkOpen) {
+      if (blurTimerRef.current) clearTimeout(blurTimerRef.current);
+      blurTimerRef.current = setTimeout(() => {
+        blurTimerRef.current = null;
+        if (!linkOpenRef.current) {
           setCoords(null);
           setColorOpen(false);
         }
-      }, 120);
+      }, 150);
     };
 
     editor.on("selectionUpdate", update);
     editor.on("transaction", update);
     editor.on("blur", handleBlur);
+    window.addEventListener("scroll", update, true);
+    window.visualViewport?.addEventListener("resize", update);
     return () => {
+      if (blurTimerRef.current) {
+        clearTimeout(blurTimerRef.current);
+        blurTimerRef.current = null;
+      }
       editor.off("selectionUpdate", update);
       editor.off("transaction", update);
       editor.off("blur", handleBlur);
+      window.removeEventListener("scroll", update, true);
+      window.visualViewport?.removeEventListener("resize", update);
     };
-  }, [editor, linkOpen]);
+  }, [editor]);
 
   if (!coords) return null;
 
@@ -212,8 +232,8 @@ export function BubbleToolbar({ editor }: BubbleToolbarProps) {
                   setColorOpen(false);
                 }}
                 style={{
-                  width: 18,
-                  height: 18,
+                  width: 24,
+                  height: 24,
                   borderRadius: "50%",
                   background: hc.color,
                   border: "1px solid var(--border-strong)",
@@ -228,7 +248,7 @@ export function BubbleToolbar({ editor }: BubbleToolbarProps) {
                 setColorOpen(false);
               }}
               style={{
-                fontSize: 10.5,
+                fontSize: "var(--text-micro)",
                 padding: "2px 5px",
                 borderRadius: 4,
                 border: "1px solid var(--border-subtle)",
@@ -287,7 +307,7 @@ export function BubbleToolbar({ editor }: BubbleToolbarProps) {
               borderRadius: 6,
               border: "1px solid var(--border-subtle)",
               background: "var(--bg-surface)",
-              fontSize: 12,
+              fontSize: "var(--text-meta)",
               outline: "none",
             }}
           />

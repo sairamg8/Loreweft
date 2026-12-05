@@ -38,9 +38,23 @@ export function CanvasShapeSvg({ node }: CanvasShapeSvgProps) {
 
     const computed = getComputedStyle(svgEl);
     const resolveCss = (val: string) => {
-      if (!val.startsWith("var(")) return val;
-      const varName = val.slice(4, -1).trim();
-      return computed.getPropertyValue(varName).trim() || "#4aa38b";
+      if (!val.includes("var(") && !val.includes("color-mix(")) return val;
+      const expanded = val.replace(
+        /var\((--[^,)]+)(?:,\s*([^)]+))?\)/g,
+        (_, name: string, fallback?: string) =>
+          computed.getPropertyValue(name.trim()).trim() || fallback?.trim() || "#4aa38b"
+      );
+      if (!expanded.includes("color-mix(")) return expanded;
+      if (typeof document !== "undefined" && svgEl.parentElement) {
+        const probe = document.createElement("span");
+        probe.style.display = "none";
+        probe.style.color = expanded;
+        svgEl.parentElement.appendChild(probe);
+        const resolved = getComputedStyle(probe).color;
+        probe.remove();
+        if (resolved) return resolved;
+      }
+      return "#4aa38b";
     };
 
     const rc = rough.svg(svgEl);

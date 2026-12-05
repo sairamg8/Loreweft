@@ -22,6 +22,22 @@ export const TaskBadgeDecorator = Extension.create({
       new Plugin({
         key: taskBadgePluginKey,
         props: {
+          handleKeyDown(view, event) {
+            if (event.key !== "Backspace") return false;
+            const { from, empty } = view.state.selection;
+            if (!empty) return false;
+            const $from = view.state.doc.resolve(from);
+            const parentText = $from.parent.textContent;
+            const offset = $from.parentOffset;
+            const before = parentText.slice(0, offset);
+            const tokenEndRe = /\s*(?:↻|📅)\d{4}-\d{2}-\d{2}\s*$/;
+            const match = before.match(tokenEndRe);
+            if (!match) return false;
+            const delFrom = from - match[0].length;
+            const tr = view.state.tr.delete(delFrom, from);
+            view.dispatch(tr);
+            return true;
+          },
           decorations(state) {
             const decorations: Decoration[] = [];
             const tokenRe = /(↻|📅)(\d{4}-\d{2}-\d{2})/g;

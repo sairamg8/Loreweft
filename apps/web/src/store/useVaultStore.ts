@@ -14,11 +14,15 @@ import {
 import {
   decryptVaultPayload,
   encryptVaultPayload,
+  getRemoteWorkspaceSyncMeta,
   mergeNotesSafely,
-  pullEncryptedBlobFromDrive,
-  pullEncryptedVaultFromDrive,
-  pushEncryptedBlobToDrive,
-  pushEncryptedVaultToDrive,
+  packVaultEnvelope,
+  PassphraseRequiredError,
+  pullBlobFromDrive,
+  pullVaultFromDrive,
+  pushBlobToDrive,
+  pushVaultSnapshotToDrive,
+  WrongPassphraseError,
   type EncryptedEnvelope,
 } from "../lib/gdriveSync";
 import {
@@ -57,9 +61,11 @@ import {
   removeDesktopWorkspace,
   renameDiskFolder,
   revealPathInOs,
+  saveDiskAttachmentAtRelPath,
   saveDiskAttachmentBytes,
   saveDiskBoards,
   saveDiskCanvas,
+  saveDiskCheckpoints,
   saveDiskCollections,
   saveDiskNote,
   saveDiskWorkspaceMeta,
@@ -86,16 +92,56 @@ import type {
   WorkspaceStorageKind,
 } from "../types/vault";
 
-// ── Pending write queues (flushed cleanly before every workspace switch) ──
+// ── Pending write queues (flushed cleanly before every workspace switch & app pause/exit) ──
 const diskSaveTimers = new Map<string, ReturnType<typeof setTimeout>>();
-const pendingDiskNotes = new Map<string, { vaultPath: string; note: VaultNote }>();
+const pendingDiskNotes = new Map<string, { vaultPath: string; note: VaultNote; gen: number }>();
 const noteDiskPathMap = new Map<string, string>();
+const noteWriteChains = new Map<string, Promise<void>>();
+const inFlightWrites = new Set<Promise<void>>();
+let activeWorkspaceGen = 0;
+
 let diskBoardsTimer: ReturnType<typeof setTimeout> | null = null;
 let pendingBoardsSave: { vaultPath: string; boards: CanvasBoard[]; activeBoardId: string } | null = null;
 let diskCollectionsTimer: ReturnType<typeof setTimeout> | null = null;
 let pendingCollectionsSave: { vaultPath: string; collections: SavedCollection[] } | null = null;
+let diskCheckpointsTimer: ReturnType<typeof setTimeout> | null = null;
+let pendingCheckpointsSave: { vaultPath: string; checkpoints: NoteCheckpoint[] } | null = null;
 let idbSaveTimer: ReturnType<typeof setTimeout> | null = null;
 let pendingIdbSnapshot: WorkspaceSnapshotData | null = null;
+
+function trackInFlight(p: Promise<void>): Promise<void> {
+  inFlightWrites.add(p);
+  return p.finally(() => {
+    inFlightWrites.delete(p);
+  });
+}
+
+function enqueueDiskNoteWrite(vaultPath: string, note: VaultNote, gen: number): Promise<void> {
+  const prevChain = noteWriteChains.get(note.id) ?? Promise.resolve();
+  const nextChain = prevChain
+    .catch(() => {})
+    .then(async () => {
+      if (gen !== activeWorkspaceGen) return;
+      const prevRel = noteDiskPathMap.get(note.id);
+      const nextRel = await saveDiskNote(vaultPath, note, prevRel);
+      if (gen === activeWorkspaceGen) {
+        noteDiskPathMap.set(note.id, nextRel);
+      }
+    })
+    .catch(() => {});
+  const tracked = trackInFlight(nextChain);
+  noteWriteChains.set(note.id, tracked);
+  return tracked;
+}
+
+function cancelPendingNoteWrite(noteId: string): void {
+  const t = diskSaveTimers.get(noteId);
+  if (t) {
+    clearTimeout(t);
+    diskSaveTimers.delete(noteId);
+  }
+  pendingDiskNotes.delete(noteId);
+}
 
 function uid(prefix: string): string {
   const rand = Math.random().toString(36).slice(2, 6).toUpperCase();
@@ -284,6 +330,8 @@ export const WORKSPACE_ICONS = ["🧭", "📚", "🚀", "🧠", "🔬", "🎨", 
 interface SyncPayload {
   workspaceId?: string;
   notes: VaultNote[];
+  folders?: string[];
+  deletedNotes?: Record<string, number>;
   canvasBoards?: CanvasBoard[];
   activeCanvasBoardId?: string;
   canvasNodes: CanvasNode[];
@@ -293,22 +341,162 @@ interface SyncPayload {
   exportedAt: number;
 }
 
+let lastPushedPassphraseValue: string | null = null;
+let autoPushTimer: ReturnType<typeof setTimeout> | null = null;
+let syncInFlight: Promise<unknown> | null = null;
+let autoPushQueued = false;
+const lastRemoteModifiedByWs = new Map<string, string>();
+const lastSyncCheckByWs = new Map<string, number>();
+
+type SyncReason =
+  | "startup"
+  | "auto"
+  | "manual"
+  | "connect"
+  | "online"
+  | "resume"
+  | "poll"
+  | "workspace-switch";
+
+function canAutoSync(s: {
+  autoSyncEnabled: boolean;
+  gdriveAccessToken: string;
+  vaultPassphrase: string;
+  sync: SyncState;
+}): boolean {
+  if (!s.autoSyncEnabled || s.sync.offline || s.sync.passphraseRequired) return false;
+  if (!(s.sync.googleConnected || s.gdriveAccessToken.trim().length > 10)) return false;
+  const passLen = s.vaultPassphrase.trim().length;
+  if (passLen > 0 && passLen < 6) return false;
+  if (typeof navigator !== "undefined" && navigator.onLine === false) return false;
+  return true;
+}
+
+function cancelAutoPushTimer(): void {
+  if (autoPushTimer) {
+    clearTimeout(autoPushTimer);
+    autoPushTimer = null;
+  }
+}
+
+function scheduleAutoPush(delayMs = 3000): void {
+  cancelAutoPushTimer();
+  const st = useVaultStore.getState();
+  if (!canAutoSync(st)) return;
+  autoPushTimer = setTimeout(() => {
+    autoPushTimer = null;
+    const latest = useVaultStore.getState();
+    if (latest.sync.pendingDeltas > 0 && canAutoSync(latest)) {
+      void latest.syncWithGoogleDrive("auto");
+    }
+  }, delayMs);
+}
+
+async function runSerializedSync<
+  T extends { ok: boolean; message: string; skipped?: boolean }
+>(mode: "auto" | "manual", task: () => Promise<T>): Promise<T> {
+  if (syncInFlight) {
+    if (mode === "auto") {
+      autoPushQueued = true;
+      return {
+        ok: true,
+        message: "Sync already in progress.",
+        skipped: true,
+      } as T;
+    }
+    try {
+      await syncInFlight;
+    } catch {
+      // Ignore prior error and continue with manual sync
+    }
+  }
+
+  const p = task();
+  syncInFlight = p;
+  try {
+    return await p;
+  } finally {
+    if (syncInFlight === p) {
+      syncInFlight = null;
+    }
+    if (autoPushQueued) {
+      autoPushQueued = false;
+      const latest = useVaultStore.getState();
+      if (latest.sync.pendingDeltas > 0 && canAutoSync(latest)) {
+        scheduleAutoPush(1200);
+      }
+    }
+  }
+}
+
+async function runDriveOpWithRefresh<T>(fn: (tk: string) => Promise<T>): Promise<T> {
+  const fetchFreshToken = async (forceRefresh = false): Promise<string> => {
+    if (isDesktopRuntime()) {
+      const fresh = await getDesktopGoogleAccessToken(forceRefresh);
+      useVaultStore.setState({ gdriveAccessToken: fresh });
+      return fresh;
+    }
+    return useVaultStore.getState().gdriveAccessToken.trim();
+  };
+
+  let tk = await fetchFreshToken(false);
+  if (!tk) {
+    throw new Error(
+      isDesktopRuntime()
+        ? "Sign in with Google Drive first."
+        : "Provide a Google Drive OAuth token."
+    );
+  }
+  try {
+    return await fn(tk);
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "";
+    if (isDesktopRuntime() && /\(401\)/.test(msg)) {
+      tk = await fetchFreshToken(true);
+      return await fn(tk);
+    }
+    throw err;
+  }
+}
+
+function mergeCanvasBoardsSafely(localBoards: CanvasBoard[], remoteBoards?: CanvasBoard[]): CanvasBoard[] {
+  if (!remoteBoards || remoteBoards.length === 0) return localBoards;
+  const byId = new Map<string, CanvasBoard>();
+  for (const lb of localBoards) {
+    byId.set(lb.id, lb);
+  }
+  for (const rb of remoteBoards) {
+    const lb = byId.get(rb.id);
+    if (!lb || (rb.updatedAt ?? 0) >= (lb.updatedAt ?? 0)) {
+      byId.set(rb.id, rb);
+    }
+  }
+  return Array.from(byId.values());
+}
+
+function mergeCollectionsSafely(
+  localCols: SavedCollection[],
+  remoteCols?: SavedCollection[]
+): SavedCollection[] {
+  if (!remoteCols || remoteCols.length === 0) return localCols;
+  const byId = new Map<string, SavedCollection>();
+  for (const lc of localCols) byId.set(lc.id, lc);
+  for (const rc of remoteCols) byId.set(rc.id, rc);
+  return Array.from(byId.values());
+}
+
 function scheduleDiskNoteSave(vaultPath: string | null, note: VaultNote) {
   if (!vaultPath || !isDesktopRuntime()) return;
-  pendingDiskNotes.set(note.id, { vaultPath, note });
+  const gen = activeWorkspaceGen;
+  pendingDiskNotes.set(note.id, { vaultPath, note, gen });
   const existing = diskSaveTimers.get(note.id);
   if (existing) clearTimeout(existing);
   const timer = setTimeout(() => {
     diskSaveTimers.delete(note.id);
     const entry = pendingDiskNotes.get(note.id);
     pendingDiskNotes.delete(note.id);
-    if (!entry) return;
-    const prevRel = noteDiskPathMap.get(entry.note.id);
-    saveDiskNote(entry.vaultPath, entry.note, prevRel)
-      .then((nextRel) => {
-        noteDiskPathMap.set(entry.note.id, nextRel);
-      })
-      .catch(() => {});
+    if (!entry || entry.gen !== activeWorkspaceGen) return;
+    void enqueueDiskNoteWrite(entry.vaultPath, entry.note, entry.gen);
   }, 250);
   diskSaveTimers.set(note.id, timer);
 }
@@ -327,9 +515,9 @@ function scheduleDiskBoardsSave(
     pendingBoardsSave = null;
     if (!pending) return;
     const active = pending.boards.find((b) => b.id === pending.activeBoardId) ?? pending.boards[0];
-    saveDiskBoards(pending.vaultPath, pending.boards).catch(() => {});
+    void trackInFlight(saveDiskBoards(pending.vaultPath, pending.boards).catch(() => {}));
     if (active) {
-      saveDiskCanvas(pending.vaultPath, active.nodes, active.edges).catch(() => {});
+      void trackInFlight(saveDiskCanvas(pending.vaultPath, active.nodes, active.edges).catch(() => {}));
     }
   }, 350);
 }
@@ -343,7 +531,20 @@ function scheduleDiskCollectionsSave(vaultPath: string | null, collections: Save
     const pending = pendingCollectionsSave;
     pendingCollectionsSave = null;
     if (!pending) return;
-    saveDiskCollections(pending.vaultPath, pending.collections).catch(() => {});
+    void trackInFlight(saveDiskCollections(pending.vaultPath, pending.collections).catch(() => {}));
+  }, 300);
+}
+
+function scheduleDiskCheckpointsSave(vaultPath: string | null, checkpoints: NoteCheckpoint[]) {
+  if (!vaultPath || !isDesktopRuntime()) return;
+  pendingCheckpointsSave = { vaultPath, checkpoints };
+  if (diskCheckpointsTimer) clearTimeout(diskCheckpointsTimer);
+  diskCheckpointsTimer = setTimeout(() => {
+    diskCheckpointsTimer = null;
+    const pending = pendingCheckpointsSave;
+    pendingCheckpointsSave = null;
+    if (!pending) return;
+    void trackInFlight(saveDiskCheckpoints(pending.vaultPath, pending.checkpoints).catch(() => {}));
   }, 300);
 }
 
@@ -355,27 +556,22 @@ function scheduleIdbWorkspaceSave(snapshot: WorkspaceSnapshotData) {
     const snap = pendingIdbSnapshot;
     pendingIdbSnapshot = null;
     if (!snap) return;
-    idbPutWorkspace(snap).catch(() => {});
+    void trackInFlight(idbPutWorkspace(snap).catch(() => {}));
   }, 250);
 }
 
-async function flushAllPendingWrites(): Promise<void> {
+export async function flushAllPendingWrites(): Promise<void> {
   // 1. Flush notes to disk
   const notePromises: Promise<void>[] = [];
   for (const [noteId, timer] of diskSaveTimers.entries()) {
     clearTimeout(timer);
     diskSaveTimers.delete(noteId);
   }
-  for (const [noteId, entry] of pendingDiskNotes.entries()) {
-    pendingDiskNotes.delete(noteId);
-    const prevRel = noteDiskPathMap.get(noteId);
-    notePromises.push(
-      saveDiskNote(entry.vaultPath, entry.note, prevRel)
-        .then((nextRel) => {
-          noteDiskPathMap.set(noteId, nextRel);
-        })
-        .catch(() => {})
-    );
+  for (const [, entry] of pendingDiskNotes.entries()) {
+    pendingDiskNotes.delete(entry.note.id);
+    if (entry.gen === activeWorkspaceGen) {
+      notePromises.push(enqueueDiskNoteWrite(entry.vaultPath, entry.note, entry.gen));
+    }
   }
 
   // 2. Flush boards
@@ -387,9 +583,9 @@ async function flushAllPendingWrites(): Promise<void> {
     const p = pendingBoardsSave;
     pendingBoardsSave = null;
     const active = p.boards.find((b) => b.id === p.activeBoardId) ?? p.boards[0];
-    notePromises.push(saveDiskBoards(p.vaultPath, p.boards).catch(() => {}));
+    notePromises.push(trackInFlight(saveDiskBoards(p.vaultPath, p.boards).catch(() => {})));
     if (active) {
-      notePromises.push(saveDiskCanvas(p.vaultPath, active.nodes, active.edges).catch(() => {}));
+      notePromises.push(trackInFlight(saveDiskCanvas(p.vaultPath, active.nodes, active.edges).catch(() => {})));
     }
   }
 
@@ -401,10 +597,21 @@ async function flushAllPendingWrites(): Promise<void> {
   if (pendingCollectionsSave) {
     const p = pendingCollectionsSave;
     pendingCollectionsSave = null;
-    notePromises.push(saveDiskCollections(p.vaultPath, p.collections).catch(() => {}));
+    notePromises.push(trackInFlight(saveDiskCollections(p.vaultPath, p.collections).catch(() => {})));
   }
 
-  // 4. Flush IndexedDB snapshot
+  // 4. Flush checkpoints
+  if (diskCheckpointsTimer) {
+    clearTimeout(diskCheckpointsTimer);
+    diskCheckpointsTimer = null;
+  }
+  if (pendingCheckpointsSave) {
+    const p = pendingCheckpointsSave;
+    pendingCheckpointsSave = null;
+    notePromises.push(trackInFlight(saveDiskCheckpoints(p.vaultPath, p.checkpoints).catch(() => {})));
+  }
+
+  // 5. Flush IndexedDB snapshot
   if (idbSaveTimer) {
     clearTimeout(idbSaveTimer);
     idbSaveTimer = null;
@@ -412,10 +619,34 @@ async function flushAllPendingWrites(): Promise<void> {
   if (pendingIdbSnapshot) {
     const snap = pendingIdbSnapshot;
     pendingIdbSnapshot = null;
-    notePromises.push(idbPutWorkspace(snap).catch(() => {}));
+    notePromises.push(trackInFlight(idbPutWorkspace(snap).catch(() => {})));
   }
 
-  await Promise.all(notePromises);
+  await Promise.all([...notePromises, ...Array.from(inFlightWrites)]);
+}
+
+if (typeof window !== "undefined") {
+  const w = window as unknown as {
+    __loreweftFlushPendingWrites?: () => void;
+    __loreweftLifecycleBound?: boolean;
+  };
+  w.__loreweftFlushPendingWrites = () => {
+    void flushAllPendingWrites();
+  };
+  if (!w.__loreweftLifecycleBound) {
+    w.__loreweftLifecycleBound = true;
+    document.addEventListener("visibilitychange", () => {
+      if (document.visibilityState === "hidden") {
+        void flushAllPendingWrites();
+      }
+    });
+    window.addEventListener("pagehide", () => {
+      void flushAllPendingWrites();
+    });
+    window.addEventListener("beforeunload", () => {
+      void flushAllPendingWrites();
+    });
+  }
 }
 
 export const MAX_FOLDER_DEPTH = 8;
@@ -506,6 +737,7 @@ interface VaultStore {
 
   // Active workspace data
   notes: VaultNote[];
+  deletedNotes: Record<string, number>;
   folders: string[];
   checkpoints: NoteCheckpoint[];
   attachments: VaultAttachment[];
@@ -524,6 +756,7 @@ interface VaultStore {
   canvasHistoryFuture: Array<{ nodes: CanvasNode[]; edges: CanvasEdge[] }>;
   savedCollections: SavedCollection[];
   sync: SyncState;
+  autoSyncEnabled: boolean;
   diskVaultPath: string | null;
   // Kept in memory only (never persisted to localStorage) for security
   gdriveAccessToken: string;
@@ -562,6 +795,8 @@ interface VaultStore {
 
   createNote: (folder?: string, title?: string, switchToNew?: boolean, status?: NoteStatus) => string;
   updateNote: (id: string, patch: Partial<VaultNote>) => void;
+  renameNoteAndLinks: (id: string, nextTitle: string) => void;
+  duplicateNote: (id: string) => string | null;
   deleteNote: (id: string) => void;
   openDailyNote: () => void;
   openTomorrowNote: () => void;
@@ -572,6 +807,7 @@ interface VaultStore {
 
   saveCheckpoint: (noteId: string, label?: string) => void;
   restoreCheckpoint: (checkpointId: string) => void;
+  deleteCheckpoint: (checkpointId: string) => void;
 
   moveCanvasNode: (id: string, x: number, y: number) => void;
   addStickyNode: (pos?: { x: number; y: number }) => string;
@@ -606,13 +842,22 @@ interface VaultStore {
   toggleFavoriteNote: (id: string) => void;
   restoreTrashedNote: (id: string) => void;
   permanentlyDeleteNote: (id: string) => void;
+  emptyTrash: () => Promise<void>;
   addSavedCollection: (col: Omit<SavedCollection, "id">) => void;
+  renameSavedCollection: (id: string, name: string) => void;
   deleteSavedCollection: (id: string) => void;
 
   setOffline: (offline: boolean) => void;
+  setAutoSyncEnabled: (enabled: boolean) => void;
   configureSyncCredentials: (token: string, passphrase: string) => void;
+  disconnectGoogleDrive: () => void;
+  removeSyncPassphrase: () => Promise<{ ok: boolean; message: string }>;
   pushToGoogleDrive: () => Promise<{ ok: boolean; message: string }>;
   pullFromGoogleDrive: () => Promise<{ ok: boolean; message: string }>;
+  syncWithGoogleDrive: (
+    reason?: SyncReason
+  ) => Promise<{ ok: boolean; message: string; skipped?: boolean }>;
+  flushAutoSyncNow: () => void;
   exportEncryptedBackup: (passphrase: string) => Promise<EncryptedEnvelope>;
   importEncryptedBackup: (envelope: EncryptedEnvelope, passphrase: string) => Promise<void>;
   deleteAllDemoData: () => Promise<{ removedNotes: number; removedCanvasItems: number }>;
@@ -625,6 +870,7 @@ const DEFAULT_TYPOGRAPHY: TypographySettings = {
   fontSize: 16,
   lineHeight: 1.74,
   measure: "70ch",
+  uiScale: "auto",
 };
 
 function buildSnapshotFromState(s: VaultStore): WorkspaceSnapshotData {
@@ -638,6 +884,8 @@ function buildSnapshotFromState(s: VaultStore): WorkspaceSnapshotData {
     activeCanvasBoardId: s.activeCanvasBoardId,
     savedCollections: s.savedCollections,
     attachments: s.attachments,
+    lastSyncedAt: s.sync.lastSyncedAt,
+    deletedNotes: s.deletedNotes,
     updatedAt: Date.now(),
   };
 }
@@ -705,6 +953,7 @@ export const useVaultStore = create<VaultStore>()(
       demoDataCleared: false,
 
       notes: SEED_NOTES,
+      deletedNotes: {},
       folders: expandFolderAncestors(SEED_NOTES.map((n) => n.folder)),
       checkpoints: [],
       attachments: [],
@@ -722,19 +971,26 @@ export const useVaultStore = create<VaultStore>()(
       canvasHistoryPast: [],
       canvasHistoryFuture: [],
       savedCollections: makeDefaultCollections(),
+      autoSyncEnabled: true,
       diskVaultPath: null,
       gdriveAccessToken: "",
       vaultPassphrase: "",
       sync: {
         offline: false,
+        autoSyncEnabled: true,
         status: "local",
         pendingDeltas: 0,
         lastSyncedAt: null,
         googleConnected: false,
         passphraseConfigured: false,
+        remoteEncrypted: false,
+        passphraseRequired: false,
       },
 
       initWorkspaces: async () => {
+        set((s) => ({
+          sync: { ...s.sync, autoSyncEnabled: s.autoSyncEnabled },
+        }));
         if (isDesktopRuntime()) {
           try {
             const diskRegistry = await listDesktopWorkspaces();
@@ -762,15 +1018,22 @@ export const useVaultStore = create<VaultStore>()(
             // Keep graceful fallback
           }
 
+          let connected = false;
           try {
             const status = await getDesktopGoogleOAuthStatus();
             if (status.connected) {
+              connected = true;
               set((s) => ({ sync: { ...s.sync, googleConnected: true } }));
             }
           } catch {
             // Ignore OAuth probe errors
           }
           set({ workspacesReady: true });
+          if (connected && canAutoSync(get())) {
+            setTimeout(() => {
+              void get().syncWithGoogleDrive("startup");
+            }, 800);
+          }
           return;
         }
 
@@ -1010,11 +1273,15 @@ export const useVaultStore = create<VaultStore>()(
         }
 
         const prevWsId = get().activeWorkspaceId;
+        cancelAutoPushTimer();
+        autoPushQueued = false;
         await flushAllPendingWrites();
+        activeWorkspaceGen += 1;
         if (prevWsId !== workspaceId) {
           revokeWorkspaceObjectUrls(prevWsId);
         }
         noteDiskPathMap.clear();
+        noteWriteChains.clear();
 
         const updatedRecord: WorkspaceRecord = {
           ...target,
@@ -1048,23 +1315,33 @@ export const useVaultStore = create<VaultStore>()(
             const boards = parseBoardsFromDisk(snap.boardsJson, snap.canvasJson);
             const activeBoard = boards[0];
             const collections = parseCollectionsFromDisk(snap.collectionsJson);
+            let checkpoints: NoteCheckpoint[] = [];
+            if (snap.checkpointsJson) {
+              try {
+                const parsedCp = JSON.parse(snap.checkpointsJson) as NoteCheckpoint[];
+                if (Array.isArray(parsedCp)) checkpoints = parsedCp;
+              } catch {
+                // ignore malformed checkpoints
+              }
+            }
 
             await saveDiskWorkspaceMeta(target.path, updatedRecord).catch(() => {});
             const updatedReg = await upsertDesktopWorkspace(updatedRecord);
 
-            const firstLive = selectLiveNotes(loadedNotes)[0] ?? loadedNotes[0];
+            const firstLive = selectLiveNotes(loadedNotes)[0];
 
             set((s) => ({
               workspaces: updatedReg,
               activeWorkspaceId: updatedRecord.id,
               diskVaultPath: target.path,
               notes: loadedNotes,
+              deletedNotes: target.deletedNotes ?? {},
               folders: expandFolderAncestors([
                 ...(snap.folders ?? []),
                 ...loadedNotes.map((n) => n.folder),
               ]),
               activeNoteId: firstLive?.id ?? "",
-              checkpoints: [],
+              checkpoints,
               attachments: snap.attachments,
               canvasBoards: boards,
               activeCanvasBoardId: activeBoard.id,
@@ -1077,12 +1354,18 @@ export const useVaultStore = create<VaultStore>()(
               sync: {
                 ...s.sync,
                 pendingDeltas: 0,
-                lastSyncedAt: null,
+                lastSyncedAt: target.lastSyncedAt ?? null,
                 status: s.sync.offline ? "offline" : "local",
+                passphraseRequired: false,
                 lastError: undefined,
               },
             }));
 
+            if (canAutoSync(get())) {
+              setTimeout(() => {
+                void get().syncWithGoogleDrive("workspace-switch");
+              }, 500);
+            }
             return { ok: true, message: `Switched to workspace "${updatedRecord.name}"` };
           }
 
@@ -1114,6 +1397,7 @@ export const useVaultStore = create<VaultStore>()(
             activeWorkspaceId: updatedRecord.id,
             diskVaultPath: null,
             notes: loadedNotes,
+            deletedNotes: snap?.deletedNotes ?? updatedRecord.deletedNotes ?? {},
             folders: expandFolderAncestors([
               ...(snap?.folders ?? []),
               ...loadedNotes.map((n) => n.folder),
@@ -1132,12 +1416,18 @@ export const useVaultStore = create<VaultStore>()(
             sync: {
               ...s.sync,
               pendingDeltas: 0,
-              lastSyncedAt: null,
+              lastSyncedAt: snap?.lastSyncedAt ?? updatedRecord.lastSyncedAt ?? null,
               status: s.sync.offline ? "offline" : "local",
+              passphraseRequired: false,
               lastError: undefined,
             },
           }));
 
+          if (canAutoSync(get())) {
+            setTimeout(() => {
+              void get().syncWithGoogleDrive("workspace-switch");
+            }, 500);
+          }
           return { ok: true, message: `Switched to workspace "${updatedRecord.name}"` };
         } catch (err) {
           return {
@@ -1171,9 +1461,20 @@ export const useVaultStore = create<VaultStore>()(
         const target = all.find((w) => w.id === workspaceId);
         if (!target) return;
 
+        if (pendingIdbSnapshot?.workspaceId === workspaceId) {
+          if (idbSaveTimer) {
+            clearTimeout(idbSaveTimer);
+            idbSaveTimer = null;
+          }
+          pendingIdbSnapshot = null;
+        }
+
         let nextList: WorkspaceRecord[];
         if (isDesktopRuntime()) {
           nextList = await removeDesktopWorkspace(workspaceId);
+          if (target.storageKind === "browser-local") {
+            await idbDeleteWorkspaceRecord(workspaceId).catch(() => {});
+          }
         } else {
           await idbDeleteWorkspaceRecord(workspaceId);
           nextList = await idbListWorkspaceRecords();
@@ -1319,19 +1620,34 @@ export const useVaultStore = create<VaultStore>()(
       createNote: (folder = "Projects", title = "Untitled Note", switchToNew = true, status = "backlog") => {
         const id = uid("01LW");
         const ts = Date.now();
+        const cleanFolder = normalizeFolderPath(folder) || "Inbox";
+        const baseTitle = title.trim() || "Untitled Note";
+        const existingTitles = new Set(
+          get()
+            .notes.filter((n) => !n.trashedAt && n.folder.toLowerCase() === cleanFolder.toLowerCase())
+            .map((n) => n.title.toLowerCase())
+        );
+        let finalTitle = baseTitle;
+        if (existingTitles.has(finalTitle.toLowerCase())) {
+          let idx = 2;
+          while (existingTitles.has(`${baseTitle} ${idx}`.toLowerCase())) {
+            idx += 1;
+          }
+          finalTitle = `${baseTitle} ${idx}`;
+        }
         const note: VaultNote = {
           id,
-          folder,
-          title,
+          folder: cleanFolder,
+          title: finalTitle,
           status,
           tags: ["draft"],
-          body: "## Notes\nStart writing here. Type `/` for commands, `[[` to link a note, or paste/drop files.",
+          body: "",
           createdAt: ts,
           updatedAt: ts,
         };
         set((s) => ({
           notes: [note, ...s.notes],
-          folders: expandFolderAncestors([...s.folders, folder]),
+          folders: expandFolderAncestors([...s.folders, cleanFolder]),
           activeNoteId: switchToNew ? id : s.activeNoteId,
           activeMode: switchToNew ? "page" : s.activeMode,
         }));
@@ -1342,17 +1658,21 @@ export const useVaultStore = create<VaultStore>()(
       },
 
       updateNote: (id, patch) => {
+        const normalizedPatch = { ...patch };
+        if (normalizedPatch.folder !== undefined) {
+          normalizedPatch.folder = normalizeFolderPath(normalizedPatch.folder) || "Inbox";
+        }
         let updated: VaultNote | null = null;
         set((s) => ({
           notes: s.notes.map((n) => {
             if (n.id === id) {
-              updated = { ...n, ...patch, updatedAt: Date.now() };
+              updated = { ...n, ...normalizedPatch, updatedAt: Date.now() };
               return updated;
             }
             return n;
           }),
-          ...(patch.folder
-            ? { folders: expandFolderAncestors([...s.folders, patch.folder]) }
+          ...(normalizedPatch.folder
+            ? { folders: expandFolderAncestors([...s.folders, normalizedPatch.folder]) }
             : {}),
         }));
         if (updated) {
@@ -1360,6 +1680,103 @@ export const useVaultStore = create<VaultStore>()(
         }
         persistActiveWorkspaceSnapshot(get());
         get().markDirty();
+      },
+
+      renameNoteAndLinks: (id, nextTitleRaw) => {
+        const current = get().notes.find((n) => n.id === id);
+        if (!current) return;
+        const nextTitle = nextTitleRaw.trim() || "Untitled Note";
+        const oldTitle = current.title.trim();
+        if (nextTitle === oldTitle) {
+          if (current.title !== nextTitle) {
+            get().updateNote(id, { title: nextTitle });
+          }
+          return;
+        }
+        get().updateNote(id, { title: nextTitle });
+        if (!oldTitle) return;
+
+        const escapedOld = oldTitle.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+        const wikiRe = new RegExp(`(\\[\\[)${escapedOld}((?:#[^\\]|\\n]+)?(?:\\|[^\\]\\n]+)?\\]\\])`, "gi");
+        const rewriteOutsideCode = (body: string): string => {
+          const parts = body.split(/(```[\s\S]*?```|`[^`\n]*`)/g);
+          let changed = false;
+          const next = parts
+            .map((part, idx) => {
+              if (idx % 2 === 1) return part;
+              const replaced = part.replace(wikiRe, (full, prefix, suffix, offset, whole) => {
+                if (offset > 0 && whole[offset - 1] === "!") return full;
+                changed = true;
+                return `${prefix}${nextTitle}${suffix}`;
+              });
+              return replaced;
+            })
+            .join("");
+          return changed ? next : body;
+        };
+
+        const modifiedNotes: VaultNote[] = [];
+        set((s) => ({
+          notes: s.notes.map((n) => {
+            if (n.id === id) return n;
+            const nextBody = rewriteOutsideCode(n.body);
+            if (nextBody !== n.body) {
+              const updated = { ...n, body: nextBody, updatedAt: Date.now() };
+              modifiedNotes.push(updated);
+              return updated;
+            }
+            return n;
+          }),
+        }));
+        const vaultPath = get().diskVaultPath;
+        for (const mn of modifiedNotes) {
+          scheduleDiskNoteSave(vaultPath, mn);
+        }
+        if (modifiedNotes.length > 0) {
+          persistActiveWorkspaceSnapshot(get());
+          get().markDirty();
+        }
+      },
+
+      duplicateNote: (id) => {
+        const source = get().notes.find((n) => n.id === id);
+        if (!source) return null;
+        const baseTitle = `${source.title} (Copy)`;
+        const existingTitles = new Set(
+          get()
+            .notes.filter((n) => !n.trashedAt && n.folder.toLowerCase() === source.folder.toLowerCase())
+            .map((n) => n.title.toLowerCase())
+        );
+        let finalTitle = baseTitle;
+        if (existingTitles.has(finalTitle.toLowerCase())) {
+          let idx = 2;
+          while (existingTitles.has(`${baseTitle} ${idx}`.toLowerCase())) {
+            idx += 1;
+          }
+          finalTitle = `${baseTitle} ${idx}`;
+        }
+        const ts = Date.now();
+        const copyId = uid("01LW");
+        const clone: VaultNote = {
+          ...source,
+          id: copyId,
+          title: finalTitle,
+          tags: [...source.tags],
+          properties: source.properties ? { ...source.properties } : undefined,
+          favorite: false,
+          trashedAt: null,
+          createdAt: ts,
+          updatedAt: ts,
+        };
+        set((s) => ({
+          notes: [clone, ...s.notes],
+          activeNoteId: copyId,
+          activeMode: "page",
+        }));
+        scheduleDiskNoteSave(get().diskVaultPath, clone);
+        persistActiveWorkspaceSnapshot(get());
+        get().markDirty();
+        return copyId;
       },
 
       deleteNote: (id) => {
@@ -1376,7 +1793,7 @@ export const useVaultStore = create<VaultStore>()(
             }),
             activeNoteId:
               s.activeNoteId === id
-                ? activeNonTrashed[0]?.id ?? s.activeNoteId
+                ? activeNonTrashed[0]?.id ?? ""
                 : s.activeNoteId,
           };
         });
@@ -1427,34 +1844,111 @@ export const useVaultStore = create<VaultStore>()(
 
       permanentlyDeleteNote: (id) => {
         const target = get().notes.find((n) => n.id === id);
+        if (!target) return;
         const vaultPath = get().diskVaultPath;
+        cancelPendingNoteWrite(id);
+
         set((s) => {
           const remaining = s.notes.filter((n) => n.id !== id);
-          if (remaining.length === 0) return s;
-          const removedNodeIds = new Set(
-            s.canvasNodes.filter((cn) => cn.type === "note" && cn.noteId === id).map((cn) => cn.id)
-          );
-          const nextNodes = s.canvasNodes.filter((cn) => !removedNodeIds.has(cn.id));
-          const nextEdges = s.canvasEdges.filter(
-            (ce) => !removedNodeIds.has(ce.from) && !removedNodeIds.has(ce.to)
-          );
-          const nextBoards = s.canvasBoards.map((b) =>
-            b.id === s.activeCanvasBoardId ? { ...b, nodes: nextNodes, edges: nextEdges } : b
-          );
+          const nextBoards = s.canvasBoards.map((b) => {
+            const removedNodeIds = new Set(
+              b.nodes.filter((cn) => cn.type === "note" && cn.noteId === id).map((cn) => cn.id)
+            );
+            if (removedNodeIds.size === 0) return b;
+            return {
+              ...b,
+              nodes: b.nodes.filter((cn) => !removedNodeIds.has(cn.id)),
+              edges: b.edges.filter((ce) => !removedNodeIds.has(ce.from) && !removedNodeIds.has(ce.to)),
+              updatedAt: Date.now(),
+            };
+          });
+          const activeBoard =
+            nextBoards.find((b) => b.id === s.activeCanvasBoardId) ?? nextBoards[0];
+          const firstLive = selectLiveNotes(remaining)[0];
+          const nextCheckpoints = s.checkpoints.filter((cp) => cp.noteId !== id);
+          const nextDeleted = { ...s.deletedNotes, [id]: Date.now() };
+          scheduleDiskCheckpointsSave(s.diskVaultPath, nextCheckpoints);
           return {
             notes: remaining,
-            activeNoteId: s.activeNoteId === id ? remaining[0].id : s.activeNoteId,
-            canvasNodes: nextNodes,
-            canvasEdges: nextEdges,
+            deletedNotes: nextDeleted,
+            activeNoteId: s.activeNoteId === id ? firstLive?.id ?? "" : s.activeNoteId,
+            canvasNodes: activeBoard?.nodes ?? s.canvasNodes,
+            canvasEdges: activeBoard?.edges ?? s.canvasEdges,
             canvasBoards: nextBoards,
-            checkpoints: s.checkpoints.filter((cp) => cp.noteId !== id),
+            checkpoints: nextCheckpoints,
           };
         });
-        if (target && vaultPath && isDesktopRuntime()) {
+        if (vaultPath && isDesktopRuntime()) {
           const rel = noteDiskPathMap.get(id) ?? computeNoteRelPath(target.folder, target.title);
           noteDiskPathMap.delete(id);
           deleteDiskNote(vaultPath, rel).catch(() => {});
           scheduleDiskBoardsSave(vaultPath, get().canvasBoards, get().activeCanvasBoardId);
+          const ws = get().workspaces.find((w) => w.id === get().activeWorkspaceId);
+          if (ws) {
+            void saveDiskWorkspaceMeta(vaultPath, { ...ws, deletedNotes: get().deletedNotes }).catch(() => {});
+          }
+        }
+        persistActiveWorkspaceSnapshot(get());
+        get().markDirty();
+      },
+
+      emptyTrash: async () => {
+        const state = get();
+        const trashed = state.notes.filter((n) => Boolean(n.trashedAt));
+        if (trashed.length === 0) return;
+        const trashedIds = new Set(trashed.map((n) => n.id));
+        const vaultPath = state.diskVaultPath;
+
+        for (const t of trashed) {
+          cancelPendingNoteWrite(t.id);
+        }
+
+        const deletedAt = Date.now();
+        set((s) => {
+          const remaining = s.notes.filter((n) => !trashedIds.has(n.id));
+          const nextBoards = s.canvasBoards.map((b) => {
+            const removedNodeIds = new Set(
+              b.nodes
+                .filter((cn) => cn.type === "note" && cn.noteId && trashedIds.has(cn.noteId))
+                .map((cn) => cn.id)
+            );
+            if (removedNodeIds.size === 0) return b;
+            return {
+              ...b,
+              nodes: b.nodes.filter((cn) => !removedNodeIds.has(cn.id)),
+              edges: b.edges.filter((ce) => !removedNodeIds.has(ce.from) && !removedNodeIds.has(ce.to)),
+              updatedAt: Date.now(),
+            };
+          });
+          const activeBoard =
+            nextBoards.find((b) => b.id === s.activeCanvasBoardId) ?? nextBoards[0];
+          const firstLive = selectLiveNotes(remaining)[0];
+          const nextCheckpoints = s.checkpoints.filter((cp) => !trashedIds.has(cp.noteId));
+          const nextDeleted = { ...s.deletedNotes };
+          for (const tid of trashedIds) nextDeleted[tid] = deletedAt;
+          scheduleDiskCheckpointsSave(s.diskVaultPath, nextCheckpoints);
+          return {
+            notes: remaining,
+            deletedNotes: nextDeleted,
+            activeNoteId: trashedIds.has(s.activeNoteId) ? firstLive?.id ?? "" : s.activeNoteId,
+            canvasNodes: activeBoard?.nodes ?? s.canvasNodes,
+            canvasEdges: activeBoard?.edges ?? s.canvasEdges,
+            canvasBoards: nextBoards,
+            checkpoints: nextCheckpoints,
+          };
+        });
+
+        if (vaultPath && isDesktopRuntime()) {
+          for (const t of trashed) {
+            const rel = noteDiskPathMap.get(t.id) ?? computeNoteRelPath(t.folder, t.title);
+            noteDiskPathMap.delete(t.id);
+            await deleteDiskNote(vaultPath, rel).catch(() => {});
+          }
+          scheduleDiskBoardsSave(vaultPath, get().canvasBoards, get().activeCanvasBoardId);
+          const ws = get().workspaces.find((w) => w.id === get().activeWorkspaceId);
+          if (ws) {
+            await saveDiskWorkspaceMeta(vaultPath, { ...ws, deletedNotes: get().deletedNotes }).catch(() => {});
+          }
         }
         persistActiveWorkspaceSnapshot(get());
         get().markDirty();
@@ -1467,6 +1961,19 @@ export const useVaultStore = create<VaultStore>()(
           return { savedCollections: next };
         });
         persistActiveWorkspaceSnapshot(get());
+        get().markDirty();
+      },
+
+      renameSavedCollection: (id, name) => {
+        const clean = name.trim();
+        if (!clean) return;
+        set((s) => {
+          const next = s.savedCollections.map((c) => (c.id === id ? { ...c, name: clean } : c));
+          scheduleDiskCollectionsSave(s.diskVaultPath, next);
+          return { savedCollections: next };
+        });
+        persistActiveWorkspaceSnapshot(get());
+        get().markDirty();
       },
 
       deleteSavedCollection: (id) => {
@@ -1476,6 +1983,7 @@ export const useVaultStore = create<VaultStore>()(
           return { savedCollections: next };
         });
         persistActiveWorkspaceSnapshot(get());
+        get().markDirty();
       },
 
       openDailyNote: () => {
@@ -1483,7 +1991,10 @@ export const useVaultStore = create<VaultStore>()(
         const state = get();
         const rollovers = computePendingCarryForwards(state.notes, today);
         const existing = state.notes.find(
-          (n) => !n.trashedAt && n.folder === "Daily" && n.title === today
+          (n) =>
+            !n.trashedAt &&
+            (n.folder === "Daily" || n.folder.startsWith("Daily/")) &&
+            n.title.trim() === today
         );
         if (existing) {
           if (rollovers.length > 0) {
@@ -1493,11 +2004,9 @@ export const useVaultStore = create<VaultStore>()(
           set({ activeNoteId: existing.id, activeMode: "page" });
           return;
         }
-        const activeWs = state.workspaces.find((w) => w.id === state.activeWorkspaceId);
         const id = get().createNote("Daily", today, true, "in-progress");
-        const baseBody = `## ${today} — ${activeWs?.name ?? "Daily"} Focus\n- [ ] Capture today's priorities\n\n## Scratchpad\n`;
         const finalBody =
-          rollovers.length > 0 ? mergeCarryForwardsIntoBody(baseBody, rollovers) : baseBody;
+          rollovers.length > 0 ? mergeCarryForwardsIntoBody("", rollovers) : "";
         get().updateNote(id, {
           tags: ["daily"],
           body: finalBody,
@@ -1507,7 +2016,10 @@ export const useVaultStore = create<VaultStore>()(
       openTomorrowNote: () => {
         const tomorrow = addDaysToDateStr(formatLocalDate(), 1);
         const existing = get().notes.find(
-          (n) => !n.trashedAt && n.folder === "Daily" && n.title === tomorrow
+          (n) =>
+            !n.trashedAt &&
+            (n.folder === "Daily" || n.folder.startsWith("Daily/")) &&
+            n.title.trim() === tomorrow
         );
         if (existing) {
           set({ activeNoteId: existing.id, activeMode: "page" });
@@ -1516,7 +2028,7 @@ export const useVaultStore = create<VaultStore>()(
         const id = get().createNote("Daily", tomorrow, true, "backlog");
         get().updateNote(id, {
           tags: ["daily"],
-          body: `## ${tomorrow} — Plan Ahead\n- [ ] Key task for tomorrow 📅${tomorrow}\n\n## Notes\n`,
+          body: "",
         });
       },
 
@@ -1548,6 +2060,7 @@ export const useVaultStore = create<VaultStore>()(
           folders: expandFolderAncestors([...s.folders, clean]),
         }));
         persistActiveWorkspaceSnapshot(get());
+        get().markDirty();
         return { ok: true };
       },
 
@@ -1558,7 +2071,15 @@ export const useVaultStore = create<VaultStore>()(
           return { ok: false, message: "Invalid folder name." };
         }
         const newParts = newPath.split("/");
-        if (newParts.length > MAX_FOLDER_DEPTH) {
+        const oldParts = oldPath.split("/");
+        const prefix = `${oldPath}/`;
+        let maxExtraDepth = 0;
+        for (const f of get().folders) {
+          if (f.startsWith(prefix)) {
+            maxExtraDepth = Math.max(maxExtraDepth, f.split("/").length - oldParts.length);
+          }
+        }
+        if (newParts.length + maxExtraDepth > MAX_FOLDER_DEPTH) {
           return { ok: false, message: `Maximum nesting depth is ${MAX_FOLDER_DEPTH} levels.` };
         }
         if (newPath.toLowerCase().startsWith(`${oldPath.toLowerCase()}/`)) {
@@ -1584,7 +2105,6 @@ export const useVaultStore = create<VaultStore>()(
           }
         }
 
-        const prefix = `${oldPath}/`;
         const remap = (p: string) =>
           p === oldPath ? newPath : p.startsWith(prefix) ? `${newPath}/${p.slice(prefix.length)}` : p;
 
@@ -1595,13 +2115,20 @@ export const useVaultStore = create<VaultStore>()(
           }
         }
 
-        set((s) => ({
-          folders: expandFolderAncestors(s.folders.map(remap)),
-          notes: s.notes.map((n) => {
-            const nextFolder = remap(n.folder);
-            return nextFolder === n.folder ? n : { ...n, folder: nextFolder, updatedAt: Date.now() };
-          }),
-        }));
+        set((s) => {
+          const nextCollections = s.savedCollections.map((c) =>
+            c.filterFolder ? { ...c, filterFolder: remap(c.filterFolder) } : c
+          );
+          scheduleDiskCollectionsSave(s.diskVaultPath, nextCollections);
+          return {
+            folders: expandFolderAncestors(s.folders.map(remap)),
+            notes: s.notes.map((n) => {
+              const nextFolder = remap(n.folder);
+              return nextFolder === n.folder ? n : { ...n, folder: nextFolder, updatedAt: Date.now() };
+            }),
+            savedCollections: nextCollections,
+          };
+        });
         persistActiveWorkspaceSnapshot(get());
         get().markDirty();
         return { ok: true };
@@ -1610,32 +2137,67 @@ export const useVaultStore = create<VaultStore>()(
       deleteFolder: async (rawPath, mode = "move-to-inbox") => {
         const target = normalizeFolderPath(rawPath);
         if (!target) return;
+        if (target === "Inbox" && mode === "move-to-inbox") return;
+
         const prefix = `${target}/`;
         const inFolder = (f: string) => f === target || f.startsWith(prefix);
-        const affectedNotes = get().notes.filter((n) => !n.trashedAt && inFolder(n.folder));
+        const allAffected = get().notes.filter((n) => inFolder(n.folder));
+        const liveAffected = allAffected.filter((n) => !n.trashedAt);
 
+        // Move BOTH live and already-trashed notes in `target` out to Inbox (when not deleting Inbox itself)
+        // so deleting the folder on disk never destroys trashed `.md` files!
         if (mode === "move-to-inbox") {
-          for (const n of affectedNotes) {
+          for (const n of allAffected) {
             get().updateNote(n.id, { folder: "Inbox" });
           }
         } else {
-          for (const n of affectedNotes) {
-            get().deleteNote(n.id);
+          for (const n of allAffected) {
+            const nextFolder = target === "Inbox" ? "Inbox" : "Inbox";
+            if (n.trashedAt) {
+              if (n.folder !== nextFolder) {
+                get().updateNote(n.id, { folder: nextFolder });
+              }
+            } else {
+              get().updateNote(n.id, { folder: nextFolder, trashedAt: Date.now() });
+            }
+          }
+          // Update activeNoteId if the currently open note was trashed
+          const activeId = get().activeNoteId;
+          if (liveAffected.some((n) => n.id === activeId)) {
+            const nextLive = selectLiveNotes(get().notes)[0];
+            set({ activeNoteId: nextLive?.id ?? "" });
           }
         }
 
         await flushAllPendingWrites();
         const vaultPath = get().diskVaultPath;
         if (vaultPath && isDesktopRuntime()) {
-          await deleteDiskFolder(vaultPath, target, mode === "trash-notes").catch(() => {});
+          if (target !== "Inbox") {
+            await deleteDiskFolder(vaultPath, target, true).catch(() => {});
+          } else {
+            // Only remove subfolders of Inbox if trashing Inbox
+            const subRoots = get().folders.filter(
+              (f) => f.startsWith("Inbox/") && f.split("/").length === 2
+            );
+            for (const sub of subRoots) {
+              await deleteDiskFolder(vaultPath, sub, true).catch(() => {});
+            }
+          }
         }
 
-        set((s) => ({
-          folders: expandFolderAncestors([
-            ...s.folders.filter((f) => !inFolder(f)),
-            ...(mode === "move-to-inbox" && affectedNotes.length > 0 ? ["Inbox"] : []),
-          ]),
-        }));
+        set((s) => {
+          const nextCollections = s.savedCollections.map((c) =>
+            c.filterFolder && inFolder(c.filterFolder) ? { ...c, filterFolder: undefined } : c
+          );
+          scheduleDiskCollectionsSave(s.diskVaultPath, nextCollections);
+          return {
+            folders: expandFolderAncestors([
+              ...s.folders.filter((f) => (target === "Inbox" ? f === "Inbox" : !inFolder(f))),
+              ...(allAffected.length > 0 ? ["Inbox"] : []),
+            ]),
+            savedCollections: nextCollections,
+          };
+        });
         persistActiveWorkspaceSnapshot(get());
         get().markDirty();
       },
@@ -1661,7 +2223,11 @@ export const useVaultStore = create<VaultStore>()(
           body: note.body,
           createdAt: Date.now(),
         };
-        set((s) => ({ checkpoints: [cp, ...s.checkpoints].slice(0, 50) }));
+        set((s) => {
+          const next = [cp, ...s.checkpoints].slice(0, 50);
+          scheduleDiskCheckpointsSave(s.diskVaultPath, next);
+          return { checkpoints: next };
+        });
         persistActiveWorkspaceSnapshot(get());
       },
 
@@ -1669,6 +2235,15 @@ export const useVaultStore = create<VaultStore>()(
         const cp = get().checkpoints.find((c) => c.id === checkpointId);
         if (!cp) return;
         get().updateNote(cp.noteId, { title: cp.title, body: cp.body });
+      },
+
+      deleteCheckpoint: (checkpointId) => {
+        set((s) => {
+          const next = s.checkpoints.filter((c) => c.id !== checkpointId);
+          scheduleDiskCheckpointsSave(s.diskVaultPath, next);
+          return { checkpoints: next };
+        });
+        persistActiveWorkspaceSnapshot(get());
       },
 
       pushCanvasHistory: () => {
@@ -1711,6 +2286,7 @@ export const useVaultStore = create<VaultStore>()(
           };
         });
         persistActiveWorkspaceSnapshot(get());
+        get().markDirty();
       },
 
       redoCanvas: () => {
@@ -1736,6 +2312,7 @@ export const useVaultStore = create<VaultStore>()(
           };
         });
         persistActiveWorkspaceSnapshot(get());
+        get().markDirty();
       },
 
       moveCanvasNode: (id, x, y) => {
@@ -1985,6 +2562,7 @@ export const useVaultStore = create<VaultStore>()(
           };
         });
         persistActiveWorkspaceSnapshot(get());
+        get().markDirty();
         return id;
       },
 
@@ -1998,6 +2576,7 @@ export const useVaultStore = create<VaultStore>()(
           canvasHistoryPast: [],
           canvasHistoryFuture: [],
         });
+        persistActiveWorkspaceSnapshot(get());
       },
 
       renameCanvasBoard: (boardId, name) => {
@@ -2009,6 +2588,7 @@ export const useVaultStore = create<VaultStore>()(
           return { canvasBoards: nextBoards };
         });
         persistActiveWorkspaceSnapshot(get());
+        get().markDirty();
       },
 
       deleteCanvasBoard: (boardId) => {
@@ -2028,9 +2608,14 @@ export const useVaultStore = create<VaultStore>()(
           };
         });
         persistActiveWorkspaceSnapshot(get());
+        get().markDirty();
       },
 
       setOffline: (offline) => {
+        if (offline) {
+          cancelAutoPushTimer();
+          autoPushQueued = false;
+        }
         set((s) => ({
           sync: {
             ...s.sync,
@@ -2044,251 +2629,342 @@ export const useVaultStore = create<VaultStore>()(
               : "local",
           },
         }));
+        if (!offline && canAutoSync(get())) {
+          void get().syncWithGoogleDrive("online");
+        }
+      },
+
+      setAutoSyncEnabled: (enabled) => {
+        if (!enabled) {
+          cancelAutoPushTimer();
+          autoPushQueued = false;
+        }
+        set((s) => ({
+          autoSyncEnabled: enabled,
+          sync: {
+            ...s.sync,
+            autoSyncEnabled: enabled,
+          },
+        }));
+        if (enabled && canAutoSync(get())) {
+          if (get().sync.pendingDeltas > 0) {
+            scheduleAutoPush(500);
+          } else {
+            void get().syncWithGoogleDrive("auto");
+          }
+        }
       },
 
       configureSyncCredentials: (token, passphrase) => {
         const cleanToken = token.trim();
         const cleanPass = passphrase.trim();
         set((s) => ({
-          gdriveAccessToken: cleanToken,
+          gdriveAccessToken: cleanToken || (isDesktopRuntime() ? s.gdriveAccessToken : ""),
           vaultPassphrase: cleanPass,
           sync: {
             ...s.sync,
-            googleConnected: cleanToken.length > 10,
+            googleConnected: isDesktopRuntime()
+              ? (cleanToken.length > 10 || s.sync.googleConnected)
+              : cleanToken.length > 10,
             passphraseConfigured: cleanPass.length >= 6,
+            passphraseRequired: false,
             lastError: undefined,
+          },
+        }));
+        if (canAutoSync(get()) && get().sync.pendingDeltas > 0) {
+          scheduleAutoPush(500);
+        }
+      },
+
+      disconnectGoogleDrive: () => {
+        cancelAutoPushTimer();
+        autoPushQueued = false;
+        lastRemoteModifiedByWs.clear();
+        lastSyncCheckByWs.clear();
+        set((s) => ({
+          gdriveAccessToken: "",
+          sync: {
+            ...s.sync,
+            googleConnected: false,
+            passphraseRequired: false,
+            remoteEncrypted: false,
+            lastError: undefined,
+            status: s.sync.offline ? "offline" : "local",
           },
         }));
       },
 
-      pushToGoogleDrive: async () => {
-        const {
-          activeWorkspaceId,
-          workspaces,
-          gdriveAccessToken,
-          vaultPassphrase,
-          notes,
-          canvasBoards,
-          activeCanvasBoardId,
-          canvasNodes,
-          canvasEdges,
-          savedCollections,
-          attachments,
-          diskVaultPath,
-          sync,
-        } = get();
-        if (sync.offline) return { ok: false, message: "Cannot push while in Offline mode." };
-        if (vaultPassphrase.length < 6) {
-          return { ok: false, message: "Enter your vault E2EE passphrase (at least 6 characters)." };
+      removeSyncPassphrase: async () => {
+        const start = get();
+        if (start.sync.offline) {
+          return { ok: false, message: "Cannot remove password while in Offline mode." };
         }
-        set((s) => ({ sync: { ...s.sync, status: "syncing", lastError: undefined } }));
-        try {
-          let token = gdriveAccessToken.trim();
-          if (!token && isDesktopRuntime()) {
-            token = await getDesktopGoogleAccessToken();
-            set({ gdriveAccessToken: token });
-          }
-          if (!token) {
-            set((s) => ({ sync: { ...s.sync, status: "local" } }));
-            return {
-              ok: false,
-              message: isDesktopRuntime()
-                ? "Sign in with Google Drive first."
-                : "Provide a Google Drive OAuth token and passphrase.",
-            };
-          }
+        const currentPass = start.vaultPassphrase.trim();
+        if (currentPass.length < 6) {
+          return {
+            ok: false,
+            message: "Unlock with your current vault password first before removing it.",
+          };
+        }
+        return runSerializedSync("manual", async () => {
+          const expectedWsId = get().activeWorkspaceId;
+          set((s) => ({ sync: { ...s.sync, status: "syncing", lastError: undefined } }));
+          try {
+            const activeWs = get().workspaces.find((w) => w.id === expectedWsId);
+            const remote = await runDriveOpWithRefresh((tk) =>
+              pullVaultFromDrive<SyncPayload>(tk, currentPass, expectedWsId)
+            );
+            if (get().activeWorkspaceId !== expectedWsId) {
+              set((s) => ({ sync: { ...s.sync, status: "local" } }));
+              return { ok: false, message: "Workspace changed during sync; aborted." };
+            }
 
-          // 1. Push content-addressed encrypted binary blobs (deduplicated)
-          const activeWs = workspaces.find((w) => w.id === activeWorkspaceId);
-          let uploadedBlobs = 0;
-          for (const att of attachments) {
-            try {
+            const latestState = get();
+            let pushNotes = latestState.notes;
+            let pushBoards = latestState.canvasBoards;
+            const pushActiveBoardId = latestState.activeCanvasBoardId;
+            let pushCollections = latestState.savedCollections;
+            let pushFolders = latestState.folders;
+            const pushDeleted: Record<string, number> = { ...latestState.deletedNotes };
+
+            if (remote?.payload && Array.isArray(remote.payload.notes)) {
+              if (remote.payload.deletedNotes) {
+                for (const [id, ts] of Object.entries(remote.payload.deletedNotes)) {
+                  pushDeleted[id] = Math.max(pushDeleted[id] ?? 0, ts);
+                }
+              }
+              const res = mergeNotesSafely(
+                latestState.notes,
+                remote.payload.notes,
+                latestState.sync.lastSyncedAt,
+                pushDeleted
+              );
+              pushNotes = res.merged.filter((n) => {
+                const rDel = remote.payload.deletedNotes?.[n.id];
+                if (!rDel) return true;
+                const localChangedAfterSync =
+                  (latestState.sync.lastSyncedAt ?? 0) > 0 &&
+                  n.updatedAt > (latestState.sync.lastSyncedAt ?? 0);
+                return localChangedAfterSync || n.updatedAt > rDel;
+              });
+              pushBoards = mergeCanvasBoardsSafely(
+                latestState.canvasBoards,
+                remote.payload.canvasBoards
+              );
+              pushCollections = mergeCollectionsSafely(
+                latestState.savedCollections,
+                remote.payload.savedCollections
+              );
+              pushFolders = expandFolderAncestors([
+                ...latestState.folders,
+                ...(remote.payload.folders ?? []),
+                ...pushNotes.map((n) => n.folder),
+              ]);
+            }
+
+            const diskPath = latestState.diskVaultPath;
+            for (const att of latestState.attachments) {
               let bytes: Uint8Array | null = null;
-              if (isDesktopRuntime() && diskVaultPath && activeWs?.storageKind === "local-folder") {
-                bytes = await readDiskAttachmentBytes(diskVaultPath, att.relPath);
+              if (isDesktopRuntime() && diskPath && activeWs?.storageKind === "local-folder") {
+                bytes = await readDiskAttachmentBytes(diskPath, att.relPath).catch(() => null);
               } else {
-                const blob = await idbGetAttachmentBlob(activeWorkspaceId, att.relPath);
+                const blob = await idbGetAttachmentBlob(expectedWsId, att.relPath).catch(() => null);
                 if (blob) bytes = new Uint8Array(await blob.arrayBuffer());
               }
               if (bytes) {
-                const res = await pushEncryptedBlobToDrive(token, att.hash, bytes, vaultPassphrase);
-                if (!res.skipped) uploadedBlobs++;
+                await runDriveOpWithRefresh((tk) =>
+                  pushBlobToDrive(tk, att.hash, bytes!, "", { forceOverwrite: true })
+                );
               }
-            } catch {
-              // Continue pushing remaining blobs & workspace metadata
             }
+
+            const activeBoard =
+              pushBoards.find((b) => b.id === pushActiveBoardId) ?? pushBoards[0];
+            const syncedAt = Date.now();
+            const payload: SyncPayload = {
+              workspaceId: expectedWsId,
+              notes: pushNotes,
+              folders: pushFolders,
+              deletedNotes: pushDeleted,
+              canvasBoards: pushBoards,
+              activeCanvasBoardId: activeBoard?.id ?? pushActiveBoardId,
+              canvasNodes: activeBoard?.nodes ?? latestState.canvasNodes,
+              canvasEdges: activeBoard?.edges ?? latestState.canvasEdges,
+              savedCollections: pushCollections,
+              attachments: latestState.attachments,
+              exportedAt: syncedAt,
+            };
+            const envelope = await packVaultEnvelope(payload, "");
+            const pushed = await runDriveOpWithRefresh((tk) =>
+              pushVaultSnapshotToDrive(tk, envelope, expectedWsId)
+            );
+            if (pushed.modifiedTime) {
+              lastRemoteModifiedByWs.set(expectedWsId, pushed.modifiedTime);
+            }
+            lastPushedPassphraseValue = "";
+
+            const updatedWsList = activeWs
+              ? latestState.workspaces.map((w) =>
+                  w.id === expectedWsId
+                    ? { ...w, lastSyncedAt: syncedAt, deletedNotes: pushDeleted }
+                    : w
+                )
+              : latestState.workspaces;
+            const updatedWsRecord = updatedWsList.find((w) => w.id === expectedWsId);
+            if (updatedWsRecord) {
+              if (isDesktopRuntime() && diskPath && activeWs?.storageKind === "local-folder") {
+                await saveDiskWorkspaceMeta(diskPath, updatedWsRecord).catch(() => {});
+                await upsertDesktopWorkspace(updatedWsRecord).catch(() => {});
+              } else {
+                await idbPutWorkspaceRecord(updatedWsRecord).catch(() => {});
+              }
+            }
+
+            set((s) => ({
+              workspaces: updatedWsList,
+              notes: pushNotes,
+              deletedNotes: pushDeleted,
+              folders: pushFolders,
+              canvasBoards: pushBoards,
+              activeCanvasBoardId: activeBoard?.id ?? s.activeCanvasBoardId,
+              canvasNodes: activeBoard?.nodes ?? s.canvasNodes,
+              canvasEdges: activeBoard?.edges ?? s.canvasEdges,
+              savedCollections: pushCollections,
+              vaultPassphrase: "",
+              sync: {
+                ...s.sync,
+                status: "synced",
+                pendingDeltas: 0,
+                lastSyncedAt: syncedAt,
+                googleConnected: true,
+                passphraseConfigured: false,
+                remoteEncrypted: false,
+                passphraseRequired: false,
+                lastError: undefined,
+              },
+            }));
+            persistActiveWorkspaceSnapshot(get());
+            return {
+              ok: true,
+              message: "Password removed. Automatic Google Drive sync is active.",
+            };
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : "Failed to remove sync password";
+            const isPassErr =
+              err instanceof PassphraseRequiredError || err instanceof WrongPassphraseError;
+            set((s) => ({
+              sync: {
+                ...s.sync,
+                status: "error",
+                passphraseRequired: isPassErr ? true : s.sync.passphraseRequired,
+                remoteEncrypted: isPassErr ? true : s.sync.remoteEncrypted,
+                lastError: msg,
+              },
+            }));
+            return { ok: false, message: msg };
           }
+        });
+      },
 
-          // 2. Push workspace-namespaced encrypted snapshot
-          const payload: SyncPayload = {
-            workspaceId: activeWorkspaceId,
-            notes,
-            canvasBoards,
-            activeCanvasBoardId,
-            canvasNodes,
-            canvasEdges,
-            savedCollections,
-            attachments,
-            exportedAt: Date.now(),
-          };
-          const envelope = await encryptVaultPayload(payload, vaultPassphrase);
-          await pushEncryptedVaultToDrive(token, envelope, activeWorkspaceId);
-
-          set((s) => ({
-            sync: {
-              ...s.sync,
-              status: "synced",
-              pendingDeltas: 0,
-              lastSyncedAt: Date.now(),
-              googleConnected: true,
-              passphraseConfigured: true,
-            },
-          }));
-          const blobNote = uploadedBlobs > 0 ? ` + ${uploadedBlobs} new encrypted media blob(s)` : "";
-          return {
-            ok: true,
-            message: `Encrypted workspace "${activeWs?.name ?? activeWorkspaceId}" pushed${blobNote}.`,
-          };
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : "Google Drive push failed";
-          set((s) => ({ sync: { ...s.sync, status: "error", lastError: msg } }));
-          return { ok: false, message: msg };
-        }
+      pushToGoogleDrive: async () => {
+        return runSerializedSync("manual", () => executePushToGoogleDrive());
       },
 
       pullFromGoogleDrive: async () => {
-        const {
-          activeWorkspaceId,
-          workspaces,
-          gdriveAccessToken,
-          vaultPassphrase,
-          notes: localNotes,
-          attachments: localAttachments,
-          sync,
-          diskVaultPath,
-        } = get();
-        if (sync.offline) return { ok: false, message: "Cannot pull while in Offline mode." };
-        if (vaultPassphrase.length < 6) {
-          return { ok: false, message: "Enter your vault E2EE passphrase (at least 6 characters)." };
+        return runSerializedSync("manual", () => executePullFromGoogleDrive());
+      },
+
+      syncWithGoogleDrive: async (reason = "auto") => {
+        const start = get();
+        if (start.sync.offline) {
+          return { ok: false, message: "Offline mode is enabled.", skipped: true };
         }
-        set((s) => ({ sync: { ...s.sync, status: "syncing", lastError: undefined } }));
-        try {
-          let token = gdriveAccessToken.trim();
-          if (!token && isDesktopRuntime()) {
-            token = await getDesktopGoogleAccessToken();
-            set({ gdriveAccessToken: token });
+        const connected =
+          start.sync.googleConnected || start.gdriveAccessToken.trim().length > 10;
+        if (!connected) {
+          return { ok: false, message: "Google Drive is not connected.", skipped: true };
+        }
+        const cleanPass = start.vaultPassphrase.trim();
+        if (cleanPass.length > 0 && cleanPass.length < 6) {
+          return {
+            ok: false,
+            message:
+              "Enter at least 6 characters for your vault password, or leave it empty for automatic sync.",
+            skipped: true,
+          };
+        }
+        if (reason !== "manual") {
+          if (!start.autoSyncEnabled) {
+            return { ok: true, message: "Auto-sync is disabled.", skipped: true };
           }
-          if (!token) {
-            set((s) => ({ sync: { ...s.sync, status: "local" } }));
+          if (start.sync.passphraseRequired) {
             return {
               ok: false,
-              message: isDesktopRuntime()
-                ? "Sign in with Google Drive first."
-                : "Provide a Google Drive OAuth token and your vault passphrase.",
+              message: "Vault password required to resume automatic sync.",
+              skipped: true,
             };
           }
+        }
 
-          const payload = await pullEncryptedVaultFromDrive<SyncPayload>(
-            token,
-            vaultPassphrase,
-            activeWorkspaceId
-          );
-          if (!payload || !Array.isArray(payload.notes) || payload.notes.length === 0) {
-            set((s) => ({ sync: { ...s.sync, status: "synced", googleConnected: true } }));
-            return { ok: false, message: "No encrypted snapshot found for this workspace in Google Drive yet." };
+        const expectedWsId = start.activeWorkspaceId;
+        if ((reason === "poll" || reason === "resume") && start.sync.pendingDeltas === 0) {
+          const lastCheck = lastSyncCheckByWs.get(expectedWsId) ?? 0;
+          if (Date.now() - lastCheck < 15_000) {
+            return { ok: true, message: "Recently checked.", skipped: true };
+          }
+        }
+
+        const mode = reason === "manual" ? "manual" : "auto";
+        return runSerializedSync(mode, async () => {
+          const cur = get();
+          if (cur.sync.offline) {
+            return { ok: false, message: "Offline mode is enabled.", skipped: true };
+          }
+          const wsId = cur.activeWorkspaceId;
+          if (cur.sync.pendingDeltas > 0) {
+            return executePushToGoogleDrive();
           }
 
-          // Safe 3-way merge so offline edits are preserved
-          const { merged, conflictCount } = mergeNotesSafely(
-            localNotes,
-            payload.notes,
-            sync.lastSyncedAt
-          );
-
-          const activeWs = workspaces.find((w) => w.id === activeWorkspaceId);
-          const attachmentsDir = activeWs?.attachmentsDir || "Assets";
-
-          // Pull any missing encrypted media blobs
-          const existingHashes = new Set(localAttachments.map((a) => a.hash));
-          const mergedAttachments = [...localAttachments];
-          let pulledBlobs = 0;
-
-          for (const remoteAtt of payload.attachments ?? []) {
-            if (existingHashes.has(remoteAtt.hash)) continue;
-            try {
-              const bytes = await pullEncryptedBlobFromDrive(token, remoteAtt.hash, vaultPassphrase);
-              if (!bytes) continue;
-              if (isDesktopRuntime() && diskVaultPath && activeWs?.storageKind === "local-folder") {
-                const saved = await saveDiskAttachmentBytes(
-                  diskVaultPath,
-                  attachmentsDir,
-                  remoteAtt.fileName,
-                  bytes
-                );
-                mergedAttachments.unshift(saved);
-              } else {
-                await idbSaveAttachmentAtExactPath(activeWorkspaceId, remoteAtt, bytes);
-                mergedAttachments.unshift(remoteAtt);
-              }
-              existingHashes.add(remoteAtt.hash);
-              pulledBlobs++;
-            } catch {
-              // Skip individual blob failure gracefully
+          lastSyncCheckByWs.set(wsId, Date.now());
+          try {
+            const meta = await runDriveOpWithRefresh((tk) =>
+              getRemoteWorkspaceSyncMeta(tk, wsId)
+            );
+            if (get().activeWorkspaceId !== wsId) {
+              return { ok: false, message: "Workspace changed during sync.", skipped: true };
             }
+            if (!meta.fileId) {
+              return executePushToGoogleDrive();
+            }
+            if (
+              (reason === "poll" || reason === "resume") &&
+              meta.modifiedTime &&
+              meta.modifiedTime === lastRemoteModifiedByWs.get(wsId)
+            ) {
+              set((s) => ({
+                sync: {
+                  ...s.sync,
+                  googleConnected: true,
+                  status: s.sync.pendingDeltas > 0 ? "local" : "synced",
+                  lastError: undefined,
+                },
+              }));
+              return { ok: true, message: "Already up to date.", skipped: true };
+            }
+            return executePullFromGoogleDrive();
+          } catch (err) {
+            const msg = err instanceof Error ? err.message : "Google Drive sync check failed";
+            set((s) => ({ sync: { ...s.sync, status: "error", lastError: msg } }));
+            return { ok: false, message: msg };
           }
+        });
+      },
 
-          const nextBoards =
-            payload.canvasBoards && payload.canvasBoards.length > 0
-              ? payload.canvasBoards
-              : get().canvasBoards;
-          const nextBoardId = payload.activeCanvasBoardId ?? nextBoards[0]?.id ?? get().activeCanvasBoardId;
-          const activeBoard = nextBoards.find((b) => b.id === nextBoardId) ?? nextBoards[0];
-
-          if (diskVaultPath && isDesktopRuntime()) {
-            for (const note of merged) {
-              const prevRel = noteDiskPathMap.get(note.id);
-              const rel = await saveDiskNote(diskVaultPath, note, prevRel);
-              noteDiskPathMap.set(note.id, rel);
-            }
-            await saveDiskBoards(diskVaultPath, nextBoards).catch(() => {});
-            if (payload.savedCollections) {
-              await saveDiskCollections(diskVaultPath, payload.savedCollections).catch(() => {});
-            }
-          }
-
-          set((s) => ({
-            notes: merged,
-            attachments: mergedAttachments,
-            canvasBoards: nextBoards,
-            activeCanvasBoardId: activeBoard?.id ?? s.activeCanvasBoardId,
-            canvasNodes: activeBoard?.nodes ?? payload.canvasNodes ?? s.canvasNodes,
-            canvasEdges: activeBoard?.edges ?? payload.canvasEdges ?? s.canvasEdges,
-            savedCollections: payload.savedCollections ?? s.savedCollections,
-            activeNoteId: selectLiveNotes(merged)[0]?.id ?? merged[0].id,
-            sync: {
-              ...s.sync,
-              status: "synced",
-              pendingDeltas: 0,
-              lastSyncedAt: Date.now(),
-              googleConnected: true,
-            },
-          }));
-          persistActiveWorkspaceSnapshot(get());
-
-          const extras = [
-            pulledBlobs > 0 ? `${pulledBlobs} media file(s)` : "",
-            conflictCount > 0 ? `${conflictCount} conflict copy(ies) preserved` : "",
-          ]
-            .filter(Boolean)
-            .join(", ");
-          return {
-            ok: true,
-            message: `Merged ${merged.length} notes from Google Drive${extras ? ` (${extras})` : ""}.`,
-          };
-        } catch (err) {
-          const msg = err instanceof Error ? err.message : "Decryption or Drive pull failed";
-          set((s) => ({ sync: { ...s.sync, status: "error", lastError: msg } }));
-          return { ok: false, message: msg };
+      flushAutoSyncNow: () => {
+        cancelAutoPushTimer();
+        const st = get();
+        if (st.sync.pendingDeltas > 0 && canAutoSync(st)) {
+          void st.syncWithGoogleDrive("auto");
         }
       },
 
@@ -2296,6 +2972,8 @@ export const useVaultStore = create<VaultStore>()(
         const {
           activeWorkspaceId,
           notes,
+          folders,
+          deletedNotes,
           canvasBoards,
           activeCanvasBoardId,
           canvasNodes,
@@ -2306,6 +2984,8 @@ export const useVaultStore = create<VaultStore>()(
         const payload: SyncPayload = {
           workspaceId: activeWorkspaceId,
           notes,
+          folders,
+          deletedNotes,
           canvasBoards,
           activeCanvasBoardId,
           canvasNodes,
@@ -2322,23 +3002,48 @@ export const useVaultStore = create<VaultStore>()(
         if (!payload || !Array.isArray(payload.notes) || payload.notes.length === 0) {
           throw new Error("Decrypted backup contains no valid notes.");
         }
+        await flushAllPendingWrites();
+        const state = get();
+        const activeWs = state.workspaces.find((w) => w.id === state.activeWorkspaceId);
         const nextBoards =
           payload.canvasBoards && payload.canvasBoards.length > 0
             ? payload.canvasBoards
-            : get().canvasBoards;
+            : state.canvasBoards;
         const activeBoard =
           nextBoards.find((b) => b.id === payload.activeCanvasBoardId) ?? nextBoards[0];
+        const nextCollections = payload.savedCollections ?? state.savedCollections;
+        const nextFolders = expandFolderAncestors([
+          ...(payload.folders ?? []),
+          ...payload.notes.map((n) => n.folder),
+        ]);
+
+        if (state.diskVaultPath && isDesktopRuntime() && activeWs?.storageKind === "local-folder") {
+          for (const oldNote of state.notes) {
+            const rel = noteDiskPathMap.get(oldNote.id) ?? computeNoteRelPath(oldNote.folder, oldNote.title);
+            noteDiskPathMap.delete(oldNote.id);
+            await deleteDiskNote(state.diskVaultPath, rel).catch(() => {});
+          }
+          for (const importedNote of payload.notes) {
+            const rel = await saveDiskNote(state.diskVaultPath, importedNote);
+            noteDiskPathMap.set(importedNote.id, rel);
+          }
+          await saveDiskBoards(state.diskVaultPath, nextBoards).catch(() => {});
+          await saveDiskCollections(state.diskVaultPath, nextCollections).catch(() => {});
+        }
 
         set((s) => ({
           notes: payload.notes,
+          deletedNotes: payload.deletedNotes ?? {},
+          folders: nextFolders,
           canvasBoards: nextBoards,
           activeCanvasBoardId: activeBoard?.id ?? s.activeCanvasBoardId,
           canvasNodes: activeBoard?.nodes ?? payload.canvasNodes ?? s.canvasNodes,
           canvasEdges: activeBoard?.edges ?? payload.canvasEdges ?? s.canvasEdges,
-          savedCollections: payload.savedCollections ?? s.savedCollections,
-          activeNoteId: payload.notes[0].id,
+          savedCollections: nextCollections,
+          activeNoteId: selectLiveNotes(payload.notes)[0]?.id ?? payload.notes[0].id,
         }));
         persistActiveWorkspaceSnapshot(get());
+        get().markDirty();
       },
 
       deleteAllDemoData: async () => {
@@ -2436,6 +3141,10 @@ export const useVaultStore = create<VaultStore>()(
           for (const att of state.attachments) {
             await deleteDiskAttachment(vaultPath, att.relPath).catch(() => {});
           }
+          const topFolders = Array.from(new Set(state.folders.map((f) => f.split("/")[0]).filter(Boolean)));
+          for (const top of topFolders) {
+            await deleteDiskFolder(vaultPath, top, true).catch(() => {});
+          }
         } else {
           for (const att of state.attachments) {
             await idbDeleteAttachment(state.activeWorkspaceId, att.relPath).catch(() => {});
@@ -2456,11 +3165,13 @@ export const useVaultStore = create<VaultStore>()(
           await saveDiskBoards(vaultPath, [cleanBoard]).catch(() => {});
           await saveDiskCanvas(vaultPath, [], []).catch(() => {});
           await saveDiskCollections(vaultPath, cleanCollections).catch(() => {});
+          await saveDiskCheckpoints(vaultPath, []).catch(() => {});
         }
 
         set({
           demoDataCleared: true,
           notes: [blank],
+          deletedNotes: {},
           folders: ["Inbox"],
           activeNoteId: blank.id,
           checkpoints: [],
@@ -2486,6 +3197,9 @@ export const useVaultStore = create<VaultStore>()(
             status: s.sync.offline ? "offline" : "local",
           },
         }));
+        if (canAutoSync(get())) {
+          scheduleAutoPush(3000);
+        }
       },
     }),
     {
@@ -2497,10 +3211,523 @@ export const useVaultStore = create<VaultStore>()(
         theme: s.theme,
         typography: s.typography,
         diskVaultPath: s.diskVaultPath,
+        autoSyncEnabled: s.autoSyncEnabled,
       }),
     }
   )
 );
+
+async function executePushToGoogleDrive(): Promise<{ ok: boolean; message: string }> {
+  const startState = useVaultStore.getState();
+  const expectedWsId = startState.activeWorkspaceId;
+  const { workspaces, vaultPassphrase, sync } = startState;
+  if (sync.offline) {
+    return { ok: false, message: "Cannot push while in Offline mode." };
+  }
+  const cleanPass = vaultPassphrase.trim();
+  if (cleanPass.length > 0 && cleanPass.length < 6) {
+    return {
+      ok: false,
+      message:
+        "Enter at least 6 characters for your vault password, or leave it empty for automatic sync.",
+    };
+  }
+  const hasPass = cleanPass.length >= 6;
+
+  useVaultStore.setState((s) => ({
+    sync: { ...s.sync, status: "syncing", lastError: undefined },
+  }));
+
+  try {
+    const activeWs = workspaces.find((w) => w.id === expectedWsId);
+    // 1. Pre-push check: pull & 3-way merge remote snapshot if one exists so offline edits aren't lost.
+    //    Also guards against overwriting a password-protected remote vault from an unlocked/empty-pass client.
+    const remote = await runDriveOpWithRefresh((tk) =>
+      pullVaultFromDrive<SyncPayload>(tk, cleanPass, expectedWsId)
+    );
+    if (useVaultStore.getState().activeWorkspaceId !== expectedWsId) {
+      useVaultStore.setState((s) => ({ sync: { ...s.sync, status: "local" } }));
+      return { ok: false, message: "Workspace changed during sync; aborted push." };
+    }
+
+    const latestState = useVaultStore.getState();
+    let pushNotes = latestState.notes;
+    let pushBoards = latestState.canvasBoards;
+    const pushActiveBoardId = latestState.activeCanvasBoardId;
+    let pushCollections = latestState.savedCollections;
+    let pushFolders = latestState.folders;
+    const pushDeleted: Record<string, number> = { ...latestState.deletedNotes };
+    let mergedConflictCount = 0;
+
+    if (remote?.payload && Array.isArray(remote.payload.notes)) {
+      if (remote.payload.deletedNotes) {
+        for (const [id, ts] of Object.entries(remote.payload.deletedNotes)) {
+          pushDeleted[id] = Math.max(pushDeleted[id] ?? 0, ts);
+        }
+      }
+      const res = mergeNotesSafely(
+        latestState.notes,
+        remote.payload.notes,
+        latestState.sync.lastSyncedAt,
+        pushDeleted
+      );
+      pushNotes = res.merged.filter((n) => {
+        const rDel = remote.payload.deletedNotes?.[n.id];
+        if (!rDel) return true;
+        const localChangedAfterSync =
+          (latestState.sync.lastSyncedAt ?? 0) > 0 &&
+          n.updatedAt > (latestState.sync.lastSyncedAt ?? 0);
+        return localChangedAfterSync || n.updatedAt > rDel;
+      });
+      mergedConflictCount = res.conflictCount;
+      pushBoards = mergeCanvasBoardsSafely(
+        latestState.canvasBoards,
+        remote.payload.canvasBoards
+      );
+      pushCollections = mergeCollectionsSafely(
+        latestState.savedCollections,
+        remote.payload.savedCollections
+      );
+      pushFolders = expandFolderAncestors([
+        ...latestState.folders,
+        ...(remote.payload.folders ?? []),
+        ...pushNotes.map((n) => n.folder),
+      ]);
+    }
+
+    // 2. Push content-addressed binary blobs (deduplicated unless password/encryption mode changed)
+    const encryptionModeChanged =
+      (remote !== null && remote.encrypted !== hasPass) ||
+      (lastPushedPassphraseValue !== null && lastPushedPassphraseValue !== cleanPass);
+    let uploadedBlobs = 0;
+    let failedBlobs = 0;
+    const diskPath = latestState.diskVaultPath;
+    for (const att of latestState.attachments) {
+      try {
+        let bytes: Uint8Array | null = null;
+        if (isDesktopRuntime() && diskPath && activeWs?.storageKind === "local-folder") {
+          bytes = await readDiskAttachmentBytes(diskPath, att.relPath);
+        } else {
+          const blob = await idbGetAttachmentBlob(expectedWsId, att.relPath);
+          if (blob) bytes = new Uint8Array(await blob.arrayBuffer());
+        }
+        if (bytes) {
+          const res = await runDriveOpWithRefresh((tk) =>
+            pushBlobToDrive(tk, att.hash, bytes!, cleanPass, {
+              forceOverwrite: encryptionModeChanged,
+            })
+          );
+          if (!res.skipped) uploadedBlobs++;
+        }
+      } catch {
+        failedBlobs++;
+      }
+    }
+
+    if (useVaultStore.getState().activeWorkspaceId !== expectedWsId) {
+      useVaultStore.setState((s) => ({ sync: { ...s.sync, status: "local" } }));
+      return { ok: false, message: "Workspace changed during sync; aborted push." };
+    }
+
+    const prePackState = useVaultStore.getState();
+    const snapshotDelta = prePackState.sync.pendingDeltas;
+    const snapshotNoteUpdatedAt = new Map(
+      prePackState.notes.map((n) => [n.id, n.updatedAt])
+    );
+
+    const activeBoard =
+      pushBoards.find((b) => b.id === pushActiveBoardId) ?? pushBoards[0];
+    const syncedAt = Date.now();
+    const payload: SyncPayload = {
+      workspaceId: expectedWsId,
+      notes: pushNotes,
+      folders: pushFolders,
+      deletedNotes: pushDeleted,
+      canvasBoards: pushBoards,
+      activeCanvasBoardId: activeBoard?.id ?? pushActiveBoardId,
+      canvasNodes: activeBoard?.nodes ?? prePackState.canvasNodes,
+      canvasEdges: activeBoard?.edges ?? prePackState.canvasEdges,
+      savedCollections: pushCollections,
+      attachments: prePackState.attachments,
+      exportedAt: syncedAt,
+    };
+    const envelope = await packVaultEnvelope(payload, cleanPass);
+    const pushed = await runDriveOpWithRefresh((tk) =>
+      pushVaultSnapshotToDrive(tk, envelope, expectedWsId)
+    );
+    if (pushed.modifiedTime) {
+      lastRemoteModifiedByWs.set(expectedWsId, pushed.modifiedTime);
+    }
+    lastPushedPassphraseValue = cleanPass;
+
+    if (
+      remote &&
+      diskPath &&
+      isDesktopRuntime() &&
+      activeWs?.storageKind === "local-folder"
+    ) {
+      for (const note of pushNotes) {
+        const prevRel = noteDiskPathMap.get(note.id);
+        const rel = await saveDiskNote(diskPath, note, prevRel);
+        noteDiskPathMap.set(note.id, rel);
+      }
+      await saveDiskBoards(diskPath, pushBoards).catch(() => {});
+      await saveDiskCollections(diskPath, pushCollections).catch(() => {});
+    }
+
+    const updatedWsList = activeWs
+      ? prePackState.workspaces.map((w) =>
+          w.id === expectedWsId
+            ? { ...w, lastSyncedAt: syncedAt, deletedNotes: pushDeleted }
+            : w
+        )
+      : prePackState.workspaces;
+    const updatedWsRecord = updatedWsList.find((w) => w.id === expectedWsId);
+    if (updatedWsRecord) {
+      if (isDesktopRuntime() && diskPath && activeWs?.storageKind === "local-folder") {
+        await saveDiskWorkspaceMeta(diskPath, updatedWsRecord).catch(() => {});
+        await upsertDesktopWorkspace(updatedWsRecord).catch(() => {});
+      } else {
+        await idbPutWorkspaceRecord(updatedWsRecord).catch(() => {});
+      }
+    }
+
+    useVaultStore.setState((s) => {
+      const remainingDeltas = Math.max(0, s.sync.pendingDeltas - snapshotDelta);
+      let finalNotes = pushNotes;
+      if (remainingDeltas > 0) {
+        const mergedById = new Map(pushNotes.map((n) => [n.id, n]));
+        for (const cur of s.notes) {
+          const snapTs = snapshotNoteUpdatedAt.get(cur.id);
+          if (snapTs === undefined || cur.updatedAt > snapTs) {
+            mergedById.set(cur.id, cur);
+          }
+        }
+        finalNotes = Array.from(mergedById.values());
+      }
+      return {
+        workspaces: updatedWsList,
+        notes: remainingDeltas > 0 ? finalNotes : pushNotes,
+        deletedNotes:
+          remainingDeltas > 0 ? { ...pushDeleted, ...s.deletedNotes } : pushDeleted,
+        folders:
+          remainingDeltas > 0
+            ? expandFolderAncestors([...pushFolders, ...s.folders])
+            : pushFolders,
+        canvasBoards:
+          remainingDeltas > 0
+            ? mergeCanvasBoardsSafely(pushBoards, s.canvasBoards)
+            : pushBoards,
+        activeCanvasBoardId:
+          remainingDeltas > 0
+            ? s.activeCanvasBoardId
+            : activeBoard?.id ?? s.activeCanvasBoardId,
+        canvasNodes:
+          remainingDeltas > 0
+            ? s.canvasNodes
+            : activeBoard?.nodes ?? s.canvasNodes,
+        canvasEdges:
+          remainingDeltas > 0
+            ? s.canvasEdges
+            : activeBoard?.edges ?? s.canvasEdges,
+        savedCollections:
+          remainingDeltas > 0
+            ? mergeCollectionsSafely(pushCollections, s.savedCollections)
+            : pushCollections,
+        sync: {
+          ...s.sync,
+          status: remainingDeltas > 0 ? "local" : "synced",
+          pendingDeltas: remainingDeltas,
+          lastSyncedAt: syncedAt,
+          googleConnected: true,
+          passphraseConfigured: hasPass,
+          remoteEncrypted: hasPass,
+          passphraseRequired: false,
+          lastError: undefined,
+        },
+      };
+    });
+    persistActiveWorkspaceSnapshot(useVaultStore.getState());
+
+    if (
+      useVaultStore.getState().sync.pendingDeltas > 0 &&
+      canAutoSync(useVaultStore.getState())
+    ) {
+      scheduleAutoPush(1500);
+    }
+
+    const extras = [
+      uploadedBlobs > 0 ? `${uploadedBlobs} new media blob(s)` : "",
+      mergedConflictCount > 0 ? `${mergedConflictCount} conflict copy(ies)` : "",
+      failedBlobs > 0 ? `${failedBlobs} attachment upload(s) failed` : "",
+    ]
+      .filter(Boolean)
+      .join(", ");
+    const modeLabel = hasPass ? "Encrypted workspace" : "Workspace";
+    return {
+      ok: true,
+      message: `${modeLabel} "${activeWs?.name ?? expectedWsId}" synced to Drive${
+        extras ? ` (${extras})` : ""
+      }.`,
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "Google Drive push failed";
+    const isPassErr =
+      err instanceof PassphraseRequiredError || err instanceof WrongPassphraseError;
+    useVaultStore.setState((s) => ({
+      sync: {
+        ...s.sync,
+        status: "error",
+        passphraseRequired: isPassErr ? true : s.sync.passphraseRequired,
+        remoteEncrypted: isPassErr ? true : s.sync.remoteEncrypted,
+        lastError: msg,
+      },
+    }));
+    return { ok: false, message: msg };
+  }
+}
+
+async function executePullFromGoogleDrive(): Promise<{ ok: boolean; message: string }> {
+  const startState = useVaultStore.getState();
+  const expectedWsId = startState.activeWorkspaceId;
+  const { vaultPassphrase, sync } = startState;
+  if (sync.offline) {
+    return { ok: false, message: "Cannot pull while in Offline mode." };
+  }
+  const cleanPass = vaultPassphrase.trim();
+  if (cleanPass.length > 0 && cleanPass.length < 6) {
+    return {
+      ok: false,
+      message:
+        "Enter at least 6 characters for your vault password, or leave it empty for automatic sync.",
+    };
+  }
+  const hasPass = cleanPass.length >= 6;
+
+  useVaultStore.setState((s) => ({
+    sync: { ...s.sync, status: "syncing", lastError: undefined },
+  }));
+
+  try {
+    const remote = await runDriveOpWithRefresh((tk) =>
+      pullVaultFromDrive<SyncPayload>(tk, cleanPass, expectedWsId)
+    );
+    if (useVaultStore.getState().activeWorkspaceId !== expectedWsId) {
+      useVaultStore.setState((s) => ({ sync: { ...s.sync, status: "local" } }));
+      return { ok: false, message: "Workspace changed during sync; aborted pull." };
+    }
+    const payload = remote?.payload;
+    if (!remote || !payload || !Array.isArray(payload.notes) || payload.notes.length === 0) {
+      useVaultStore.setState((s) => ({
+        sync: {
+          ...s.sync,
+          status: s.sync.pendingDeltas > 0 ? "local" : "synced",
+          googleConnected: true,
+          passphraseConfigured: hasPass,
+          remoteEncrypted: remote?.encrypted ?? false,
+          passphraseRequired: false,
+          lastError: undefined,
+        },
+      }));
+      return {
+        ok: false,
+        message: "No snapshot found for this workspace in Google Drive yet.",
+      };
+    }
+
+    // Re-read latest store state before merging (safe against concurrent edits during network download)
+    const preMergeState = useVaultStore.getState();
+    const localNotes = preMergeState.notes;
+    const localAttachments = preMergeState.attachments;
+    const diskPath = preMergeState.diskVaultPath;
+    const activeWs = preMergeState.workspaces.find((w) => w.id === expectedWsId);
+    const attachmentsDir = activeWs?.attachmentsDir || "Assets";
+
+    const mergedDeleted: Record<string, number> = { ...preMergeState.deletedNotes };
+    if (payload.deletedNotes) {
+      for (const [id, ts] of Object.entries(payload.deletedNotes)) {
+        mergedDeleted[id] = Math.max(mergedDeleted[id] ?? 0, ts);
+      }
+    }
+
+    const { merged: rawMerged, conflictCount } = mergeNotesSafely(
+      localNotes,
+      payload.notes,
+      preMergeState.sync.lastSyncedAt,
+      mergedDeleted
+    );
+    const merged = rawMerged.filter((n) => {
+      const rDel = payload.deletedNotes?.[n.id];
+      if (!rDel) return true;
+      const localChangedAfterSync =
+        (preMergeState.sync.lastSyncedAt ?? 0) > 0 &&
+        n.updatedAt > (preMergeState.sync.lastSyncedAt ?? 0);
+      return localChangedAfterSync || n.updatedAt > rDel;
+    });
+
+    // Pull any missing media blobs
+    const existingHashes = new Set(localAttachments.map((a) => a.hash));
+    const mergedAttachments = [...localAttachments];
+    let pulledBlobs = 0;
+    let failedBlobs = 0;
+
+    for (const remoteAtt of payload.attachments ?? []) {
+      if (existingHashes.has(remoteAtt.hash)) continue;
+      try {
+        const bytes = await runDriveOpWithRefresh((tk) =>
+          pullBlobFromDrive(tk, remoteAtt.hash, cleanPass)
+        );
+        if (useVaultStore.getState().activeWorkspaceId !== expectedWsId) {
+          useVaultStore.setState((s) => ({ sync: { ...s.sync, status: "local" } }));
+          return { ok: false, message: "Workspace changed during sync; aborted pull." };
+        }
+        if (!bytes) continue;
+        if (isDesktopRuntime() && diskPath && activeWs?.storageKind === "local-folder") {
+          const saved = remoteAtt.relPath
+            ? await saveDiskAttachmentAtRelPath(diskPath, remoteAtt.relPath, bytes)
+            : await saveDiskAttachmentBytes(
+                diskPath,
+                attachmentsDir,
+                remoteAtt.fileName,
+                bytes
+              );
+          mergedAttachments.unshift(saved);
+        } else {
+          await idbSaveAttachmentAtExactPath(expectedWsId, remoteAtt, bytes);
+          mergedAttachments.unshift(remoteAtt);
+        }
+        existingHashes.add(remoteAtt.hash);
+        pulledBlobs++;
+      } catch {
+        failedBlobs++;
+      }
+    }
+
+    if (useVaultStore.getState().activeWorkspaceId !== expectedWsId) {
+      useVaultStore.setState((s) => ({ sync: { ...s.sync, status: "local" } }));
+      return { ok: false, message: "Workspace changed during sync; aborted pull." };
+    }
+
+    const latestState = useVaultStore.getState();
+    const nextBoards = mergeCanvasBoardsSafely(
+      latestState.canvasBoards,
+      payload.canvasBoards
+    );
+    const preferredBoardId = nextBoards.some((b) => b.id === latestState.activeCanvasBoardId)
+      ? latestState.activeCanvasBoardId
+      : payload.activeCanvasBoardId ?? nextBoards[0]?.id;
+    const activeBoard =
+      nextBoards.find((b) => b.id === preferredBoardId) ?? nextBoards[0];
+    const nextCollections = mergeCollectionsSafely(
+      latestState.savedCollections,
+      payload.savedCollections
+    );
+    const nextFolders = expandFolderAncestors([
+      ...latestState.folders,
+      ...(payload.folders ?? []),
+      ...merged.map((n) => n.folder),
+    ]);
+
+    if (diskPath && isDesktopRuntime() && activeWs?.storageKind === "local-folder") {
+      const mergedIds = new Set(merged.map((n) => n.id));
+      for (const oldNote of localNotes) {
+        if (!mergedIds.has(oldNote.id)) {
+          const rel =
+            noteDiskPathMap.get(oldNote.id) ??
+            computeNoteRelPath(oldNote.folder, oldNote.title);
+          noteDiskPathMap.delete(oldNote.id);
+          await deleteDiskNote(diskPath, rel).catch(() => {});
+        }
+      }
+      for (const note of merged) {
+        const prevRel = noteDiskPathMap.get(note.id);
+        const rel = await saveDiskNote(diskPath, note, prevRel);
+        noteDiskPathMap.set(note.id, rel);
+      }
+      await saveDiskBoards(diskPath, nextBoards).catch(() => {});
+      await saveDiskCollections(diskPath, nextCollections).catch(() => {});
+    }
+
+    if (remote.modifiedTime) {
+      lastRemoteModifiedByWs.set(expectedWsId, remote.modifiedTime);
+    }
+
+    const syncedAt = Date.now();
+    const updatedWsList = latestState.workspaces.map((w) =>
+      w.id === expectedWsId
+        ? { ...w, lastSyncedAt: syncedAt, deletedNotes: mergedDeleted }
+        : w
+    );
+    const updatedWsRecord = updatedWsList.find((w) => w.id === expectedWsId);
+    if (updatedWsRecord) {
+      if (diskPath && isDesktopRuntime() && activeWs?.storageKind === "local-folder") {
+        await saveDiskWorkspaceMeta(diskPath, updatedWsRecord).catch(() => {});
+        await upsertDesktopWorkspace(updatedWsRecord).catch(() => {});
+      } else {
+        await idbPutWorkspaceRecord(updatedWsRecord).catch(() => {});
+      }
+    }
+
+    const liveMerged = selectLiveNotes(merged);
+    useVaultStore.setState((s) => {
+      const keepActiveNote = liveMerged.some((n) => n.id === s.activeNoteId);
+      const nextActiveNoteId = keepActiveNote
+        ? s.activeNoteId
+        : liveMerged[0]?.id ?? merged[0]?.id ?? "";
+      return {
+        workspaces: updatedWsList,
+        notes: merged,
+        deletedNotes: mergedDeleted,
+        folders: nextFolders,
+        attachments: mergedAttachments,
+        canvasBoards: nextBoards,
+        activeCanvasBoardId: activeBoard?.id ?? s.activeCanvasBoardId,
+        canvasNodes: activeBoard?.nodes ?? payload.canvasNodes ?? s.canvasNodes,
+        canvasEdges: activeBoard?.edges ?? payload.canvasEdges ?? s.canvasEdges,
+        savedCollections: nextCollections,
+        activeNoteId: nextActiveNoteId,
+        sync: {
+          ...s.sync,
+          status: "synced",
+          pendingDeltas: 0,
+          lastSyncedAt: syncedAt,
+          googleConnected: true,
+          passphraseConfigured: hasPass,
+          remoteEncrypted: remote.encrypted,
+          passphraseRequired: false,
+          lastError: undefined,
+        },
+      };
+    });
+    persistActiveWorkspaceSnapshot(useVaultStore.getState());
+
+    const extras = [
+      pulledBlobs > 0 ? `${pulledBlobs} media file(s)` : "",
+      conflictCount > 0 ? `${conflictCount} conflict copy(ies) preserved` : "",
+      failedBlobs > 0 ? `${failedBlobs} attachment(s) failed` : "",
+    ]
+      .filter(Boolean)
+      .join(", ");
+    return {
+      ok: true,
+      message: `Merged ${merged.length} notes from Google Drive${extras ? ` (${extras})` : ""}.`,
+    };
+  } catch (err) {
+    const msg = err instanceof Error ? err.message : "Decryption or Drive pull failed";
+    const isPassErr =
+      err instanceof PassphraseRequiredError || err instanceof WrongPassphraseError;
+    useVaultStore.setState((s) => ({
+      sync: {
+        ...s.sync,
+        status: "error",
+        passphraseRequired: isPassErr ? true : s.sync.passphraseRequired,
+        remoteEncrypted: isPassErr ? true : s.sync.remoteEncrypted,
+        lastError: msg,
+      },
+    }));
+    return { ok: false, message: msg };
+  }
+}
 
 export const FONT_PRESET_MAP: Record<FontPreset, { label: string; sub: string; cssVar: string; tracking: string }> = {
   humanist: { label: "Humanist", sub: "Inter · Crisp Sans", cssVar: "var(--font-humanist)", tracking: "-0.011em" },

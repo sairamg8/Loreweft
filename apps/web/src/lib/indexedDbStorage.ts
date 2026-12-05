@@ -50,8 +50,25 @@ function openDb(): Promise<IDBDatabase> {
           blobStore.createIndex("by_ws_hash", ["workspaceId", "hash"], { unique: false });
         }
       };
-      req.onsuccess = () => resolve(req.result);
-      req.onerror = () => reject(req.error ?? new Error("IndexedDB open failed"));
+      req.onsuccess = () => {
+        const db = req.result;
+        db.onclose = () => {
+          dbPromise = null;
+        };
+        db.onversionchange = () => {
+          db.close();
+          dbPromise = null;
+        };
+        resolve(db);
+      };
+      req.onerror = () => {
+        dbPromise = null;
+        reject(req.error ?? new Error("IndexedDB open failed"));
+      };
+      req.onblocked = () => {
+        dbPromise = null;
+        reject(new Error("IndexedDB upgrade blocked by another open tab."));
+      };
     });
   }
   return dbPromise;
@@ -127,17 +144,13 @@ export function inferMimeType(fileName: string, providedMime?: string): string {
 }
 
 export async function idbListWorkspaceRecords(): Promise<WorkspaceRecord[]> {
-  try {
-    const db = await openDb();
-    const tx = db.transaction(STORE_REGISTRY, "readonly");
-    const all = await reqToPromise(tx.objectStore(STORE_REGISTRY).getAll());
-    return (all as WorkspaceRecord[]).sort((a, b) => {
-      if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
-      return b.lastOpenedAt - a.lastOpenedAt;
-    });
-  } catch {
-    return [];
-  }
+  const db = await openDb();
+  const tx = db.transaction(STORE_REGISTRY, "readonly");
+  const all = await reqToPromise(tx.objectStore(STORE_REGISTRY).getAll());
+  return (all as WorkspaceRecord[]).sort((a, b) => {
+    if (a.pinned !== b.pinned) return a.pinned ? -1 : 1;
+    return b.lastOpenedAt - a.lastOpenedAt;
+  });
 }
 
 export async function idbPutWorkspaceRecord(record: WorkspaceRecord): Promise<void> {
@@ -206,23 +219,6 @@ export async function idbSaveAttachment(
   const mimeType = inferMimeType(originalName, providedMime);
   const db = await openDb();
 
-  // Deduplicate by (workspaceId, hash)
-  const checkTx = db.transaction(STORE_BLOBS, "readonly");
-  const idx = checkTx.objectStore(STORE_BLOBS).index("by_ws_hash");
-  const existing = (await reqToPromise(idx.get([workspaceId, hash]))) as
-    | StoredBlobRecord
-    | undefined;
-  if (existing) {
-    return {
-      hash: existing.hash,
-      relPath: existing.relPath,
-      fileName: existing.fileName,
-      mimeType: existing.mimeType,
-      sizeBytes: existing.sizeBytes,
-      createdAt: existing.createdAt,
-    };
-  }
-
   const dotIdx = originalName.lastIndexOf(".");
   const stem = dotIdx > 0 ? originalName.slice(0, dotIdx) : originalName;
   const ext =
@@ -233,6 +229,26 @@ export async function idbSaveAttachment(
           .slice(0, 12)
           .toLowerCase()
       : "";
+
+  // Deduplicate by (workspaceId, hash) ONLY when the normalized file extension also matches
+  const checkTx = db.transaction(STORE_BLOBS, "readonly");
+  const idx = checkTx.objectStore(STORE_BLOBS).index("by_ws_hash");
+  const matches = (await reqToPromise(idx.getAll([workspaceId, hash]))) as StoredBlobRecord[];
+  const existing = matches.find((m) => {
+    const mDot = m.fileName.lastIndexOf(".");
+    const mExt = mDot > 0 ? m.fileName.slice(mDot + 1).toLowerCase() : "";
+    return mExt === ext;
+  });
+  if (existing) {
+    return {
+      hash: existing.hash,
+      relPath: existing.relPath,
+      fileName: existing.fileName,
+      mimeType: existing.mimeType,
+      sizeBytes: existing.sizeBytes,
+      createdAt: existing.createdAt,
+    };
+  }
   const slug = sanitizeSlug(stem);
   const fileName = ext ? `${slug}-${hash.slice(0, 8)}.${ext}` : `${slug}-${hash.slice(0, 8)}`;
   const relPath = `${dirName}/${fileName}`;

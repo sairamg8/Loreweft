@@ -102,7 +102,24 @@ interface ParsedTaskLine {
 
 function parseTaskLines(body: string): ParsedTaskLine[] {
   const out: ParsedTaskLine[] = [];
+  let fence: { char: string; len: number } | null = null;
   for (const line of body.replace(/\r\n/g, "\n").split("\n")) {
+    const fm = line.match(/^\s{0,3}(`{3,}|~{3,})(.*)$/);
+    if (fm) {
+      const marker = fm[1];
+      const info = fm[2];
+      if (!fence) {
+        if (marker[0] === "~" || !info.includes("`")) {
+          fence = { char: marker[0], len: marker.length };
+        }
+        continue;
+      } else if (marker[0] === fence.char && marker.length >= fence.len && info.trim() === "") {
+        fence = null;
+        continue;
+      }
+    }
+    if (fence) continue;
+
     const m = line.match(TASK_LINE_RE);
     if (!m) continue;
     const checked = m[2].toLowerCase() === "x";
@@ -140,7 +157,7 @@ export function computePendingCarryForwards(
     .filter(isDailyNote)
     .sort((a, b) => a.title.localeCompare(b.title));
 
-  const targetNote = dailyNotes.find((n) => n.title === targetDate);
+  const targetNote = dailyNotes.find((n) => n.title.trim() === targetDate);
   const dismissedKeys = new Set<string>(
     (targetNote?.properties?.dismissedTasks ?? "")
       .split("||")
@@ -156,6 +173,7 @@ export function computePendingCarryForwards(
       originDate: string;
       scheduledDate: string | null;
       completedOnOrBeforeTarget: boolean;
+      completedDate: string | null;
       presentOnTarget: boolean;
     }
   >();
@@ -174,22 +192,27 @@ export function computePendingCarryForwards(
           originDate: effectiveOrigin,
           scheduledDate: t.scheduledDate,
           completedOnOrBeforeTarget: t.checked,
+          completedDate: t.checked ? noteDate : null,
           presentOnTarget: noteDate === targetDate,
         });
       } else {
-        // Preserve earliest origin date
-        if (effectiveOrigin < existing.originDate) {
+        if (effectiveOrigin < existing.originDate && !existing.completedOnOrBeforeTarget) {
           existing.originDate = effectiveOrigin;
         }
-        if (t.scheduledDate) {
-          existing.scheduledDate = t.scheduledDate;
-        }
+        existing.scheduledDate = t.scheduledDate;
         existing.cleanText = t.cleanText;
         if (t.checked) {
           existing.completedOnOrBeforeTarget = true;
-        } else if (noteDate === targetDate) {
-          // Explicitly reopened on targetDate
+          existing.completedDate = noteDate;
+        } else if (
+          noteDate === targetDate ||
+          (existing.completedOnOrBeforeTarget &&
+            (!existing.completedDate || noteDate > existing.completedDate) &&
+            !t.originDate)
+        ) {
+          // Explicitly reopened on targetDate or newly re-added on a later day
           existing.completedOnOrBeforeTarget = false;
+          existing.originDate = effectiveOrigin;
         }
         if (noteDate === targetDate) {
           existing.presentOnTarget = true;
@@ -206,7 +229,14 @@ export function computePendingCarryForwards(
     // If scheduled for a future date after targetDate, do not carry into targetDate yet
     if (info.scheduledDate && info.scheduledDate > targetDate) continue;
 
-    const ageDays = Math.max(1, diffCalendarDays(info.originDate, targetDate));
+    const effectiveStart =
+      info.scheduledDate && info.scheduledDate > info.originDate
+        ? info.scheduledDate
+        : info.originDate;
+    const ageDays =
+      info.scheduledDate === targetDate
+        ? 0
+        : Math.max(1, diffCalendarDays(effectiveStart, targetDate));
     const schedSuffix = info.scheduledDate ? ` 📅${info.scheduledDate}` : "";
     const rawLine = `- [ ] ${info.cleanText} ↻${info.originDate}${schedSuffix}`;
     pending.push({
@@ -257,7 +287,7 @@ export function getDailyTaskSummary(
   todayStr = formatLocalDate()
 ): DailyTaskSummary {
   const pendingRollovers = computePendingCarryForwards(notes, todayStr);
-  const todayNote = notes.find((n) => isDailyNote(n) && n.title === todayStr);
+  const todayNote = notes.find((n) => isDailyNote(n) && n.title.trim() === todayStr);
 
   let todayOpenCount = 0;
   let carriedInToday = 0;
@@ -269,17 +299,19 @@ export function getDailyTaskSummary(
       if (t.checked) continue;
       if (t.scheduledDate && t.scheduledDate > todayStr) continue;
       todayOpenCount++;
-      if (t.originDate && t.originDate < todayStr) {
+      const effectiveOrigin =
+        t.scheduledDate && t.originDate && t.scheduledDate > t.originDate
+          ? t.scheduledDate
+          : t.originDate;
+      if (effectiveOrigin && effectiveOrigin < todayStr) {
         carriedInToday++;
-        maxAgeDays = Math.max(maxAgeDays, diffCalendarDays(t.originDate, todayStr));
+        maxAgeDays = Math.max(maxAgeDays, diffCalendarDays(effectiveOrigin, todayStr));
+      } else if (t.scheduledDate && t.scheduledDate < todayStr) {
+        carriedInToday++;
+        maxAgeDays = Math.max(maxAgeDays, diffCalendarDays(t.scheduledDate, todayStr));
       }
-      if (t.scheduledDate) {
-        if (t.scheduledDate === todayStr) {
-          scheduledTodayCount++;
-        } else if (t.scheduledDate < todayStr) {
-          carriedInToday++;
-          maxAgeDays = Math.max(maxAgeDays, diffCalendarDays(t.scheduledDate, todayStr));
-        }
+      if (t.scheduledDate === todayStr) {
+        scheduledTodayCount++;
       }
     }
   }

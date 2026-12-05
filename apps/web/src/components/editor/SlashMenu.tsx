@@ -208,7 +208,7 @@ export const SLASH_COMMANDS: SlashCommandItem[] = [
     group: "Structured",
     keywords: ["date", "today", "time"],
     icon: Calendar,
-    run: (e) => e.chain().focus().insertContent(new Date().toISOString().slice(0, 10)).run(),
+    run: (e) => e.chain().focus().insertContent(formatLocalDate()).run(),
   },
   {
     id: "tomorrow",
@@ -221,7 +221,7 @@ export const SLASH_COMMANDS: SlashCommandItem[] = [
       e
         .chain()
         .focus()
-        .insertContent(new Date(Date.now() + 86_400_000).toISOString().slice(0, 10))
+        .insertContent(addDaysToDateStr(formatLocalDate(), 1))
         .run(),
   },
   {
@@ -331,14 +331,22 @@ export function SlashMenu({
   const [selectedIndex, setSelectedIndex] = useState(0);
   const menuRef = useRef<HTMLDivElement>(null);
 
+  const groups: Array<"Basic" | "Media" | "Structured" | "Knowledge"> = [
+    "Basic",
+    "Media",
+    "Structured",
+    "Knowledge",
+  ];
+
   const q = query.trim().toLowerCase();
-  const filtered = SLASH_COMMANDS.filter(
+  const filteredRaw = SLASH_COMMANDS.filter(
     (c) =>
       !q ||
       c.label.toLowerCase().includes(q) ||
       c.desc.toLowerCase().includes(q) ||
       c.keywords.some((k) => k.includes(q))
   );
+  const orderedFiltered = groups.flatMap((g) => filteredRaw.filter((i) => i.group === g));
 
   useEffect(() => {
     setSelectedIndex(0);
@@ -366,16 +374,18 @@ export function SlashMenu({
       if (e.key === "ArrowDown") {
         e.preventDefault();
         e.stopPropagation();
-        setSelectedIndex((i) => (filtered.length ? (i + 1) % filtered.length : 0));
+        setSelectedIndex((i) => (orderedFiltered.length ? (i + 1) % orderedFiltered.length : 0));
       } else if (e.key === "ArrowUp") {
         e.preventDefault();
         e.stopPropagation();
-        setSelectedIndex((i) => (filtered.length ? (i - 1 + filtered.length) % filtered.length : 0));
+        setSelectedIndex((i) =>
+          orderedFiltered.length ? (i - 1 + orderedFiltered.length) % orderedFiltered.length : 0
+        );
       } else if (e.key === "Enter") {
-        if (filtered[selectedIndex]) {
+        if (orderedFiltered[selectedIndex]) {
           e.preventDefault();
           e.stopPropagation();
-          execute(filtered[selectedIndex]);
+          execute(orderedFiltered[selectedIndex]);
         }
       } else if (e.key === "Escape") {
         e.preventDefault();
@@ -384,24 +394,25 @@ export function SlashMenu({
     };
     window.addEventListener("keydown", onKeyDown, true);
     return () => window.removeEventListener("keydown", onKeyDown, true);
-  }, [open, filtered, selectedIndex, slashRange]);
+  }, [open, orderedFiltered, selectedIndex, slashRange]);
 
   if (!open) return null;
 
-  const groups: Array<"Basic" | "Media" | "Structured" | "Knowledge"> = [
-    "Basic",
-    "Media",
-    "Structured",
-    "Knowledge",
-  ];
   let flatIdx = -1;
-
-  const clampedTop = Math.max(12, Math.min(position.top + 8, window.innerHeight - 360));
+  const vvHeight = window.visualViewport?.height ?? window.innerHeight;
+  const vvTop = window.visualViewport?.offsetTop ?? 0;
+  const menuHeight = Math.min(340, Math.max(160, vvHeight - 80));
+  const spaceBelow = vvTop + vvHeight - (position.top + 8) - 12;
+  const clampedTop =
+    spaceBelow < 180 && position.top - 28 - vvTop > spaceBelow
+      ? Math.max(vvTop + 12, position.top - 28 - Math.min(menuHeight, position.top - 28 - vvTop - 12))
+      : Math.max(vvTop + 12, Math.min(position.top + 8, vvTop + vvHeight - menuHeight - 12));
   const clampedLeft = Math.max(12, Math.min(position.left, window.innerWidth - 296));
 
   return (
     <div
       ref={menuRef}
+      data-editor-popup="true"
       className="affine-floating-menu"
       style={{
         position: "fixed",
@@ -409,26 +420,26 @@ export function SlashMenu({
         left: clampedLeft,
         width: 280,
         maxWidth: "calc(100vw - 24px)",
-        maxHeight: 340,
+        maxHeight: menuHeight,
         overflowY: "auto",
         zIndex: 80,
       }}
       onMouseDown={(e) => e.preventDefault()}
     >
-      {filtered.length === 0 ? (
-        <div style={{ padding: "12px 14px", fontSize: 12, color: "var(--text-muted)" }}>
+      {orderedFiltered.length === 0 ? (
+        <div style={{ padding: "12px 14px", fontSize: "var(--text-meta)", color: "var(--text-muted)" }}>
           No matching block for “/{query}”
         </div>
       ) : (
         groups.map((group) => {
-          const items = filtered.filter((i) => i.group === group);
+          const items = orderedFiltered.filter((i) => i.group === group);
           if (items.length === 0) return null;
           return (
             <div key={group} style={{ padding: "4px 6px" }}>
               <div
                 style={{
                   padding: "4px 8px",
-                  fontSize: 10.5,
+                  fontSize: "var(--text-micro)",
                   fontWeight: 600,
                   textTransform: "uppercase",
                   letterSpacing: "0.06em",
@@ -453,10 +464,10 @@ export function SlashMenu({
                       <Icon size={15} />
                     </span>
                     <div style={{ minWidth: 0 }}>
-                      <div style={{ fontWeight: 500, fontSize: 12.5, color: "var(--text-primary)" }}>
+                      <div style={{ fontWeight: 500, fontSize: "var(--text-secondary)", color: "var(--text-primary)" }}>
                         {item.label}
                       </div>
-                      <div style={{ fontSize: 11, color: "var(--text-muted)" }}>{item.desc}</div>
+                      <div style={{ fontSize: "var(--text-micro)", color: "var(--text-muted)" }}>{item.desc}</div>
                     </div>
                   </button>
                 );

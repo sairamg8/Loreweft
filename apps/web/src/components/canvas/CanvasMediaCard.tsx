@@ -30,16 +30,26 @@ export function CanvasMediaCard({ node }: CanvasMediaCardProps) {
   const [url, setUrl] = useState<string | null>(() =>
     resolveAssetUrlSync(src, activeWorkspaceId, isLocalDisk)
   );
+  const [status, setStatus] = useState<"loading" | "ready" | "missing">(() =>
+    resolveAssetUrlSync(src, activeWorkspaceId, isLocalDisk) ? "ready" : "loading"
+  );
+  const [openError, setOpenError] = useState<string | null>(null);
 
   useEffect(() => {
     let alive = true;
     const sync = resolveAssetUrlSync(src, activeWorkspaceId, isLocalDisk);
     if (sync) {
       setUrl(sync);
+      setStatus("ready");
       return;
     }
+    setUrl(null);
+    setStatus(src ? "loading" : "missing");
+    if (!src) return;
     void resolveAssetUrl(src, activeWorkspaceId, isLocalDisk).then((u) => {
-      if (alive) setUrl(u);
+      if (!alive) return;
+      setUrl(u);
+      setStatus(u ? "ready" : "missing");
     });
     return () => {
       alive = false;
@@ -63,17 +73,19 @@ export function CanvasMediaCard({ node }: CanvasMediaCardProps) {
           boxShadow: "var(--shadow-md)",
         }}
       >
-        <div style={{ flex: 1, minHeight: 0, overflow: "hidden", background: "var(--bg-sidebar)" }}>
-          {url ? (
+        <div style={{ flex: 1, minHeight: 0, overflow: "hidden", background: "var(--bg-sidebar)", display: "flex", alignItems: "center", justifyContent: "center" }}>
+          {url && status !== "missing" ? (
             <img
               src={url}
               alt={label}
               draggable={false}
+              onLoad={() => setStatus("ready")}
+              onError={() => setStatus("missing")}
               style={{ width: "100%", height: "100%", objectFit: "contain", display: "block", pointerEvents: "none" }}
             />
           ) : (
-            <div style={{ padding: 16, fontSize: 12, color: "var(--text-muted)" }}>
-              Loading image…
+            <div style={{ padding: 16, fontSize: "var(--text-meta)", color: "var(--text-muted)", textAlign: "center" }}>
+              {status === "loading" ? "Loading image…" : "Missing or unavailable image"}
             </div>
           )}
         </div>
@@ -85,7 +97,7 @@ export function CanvasMediaCard({ node }: CanvasMediaCardProps) {
             alignItems: "center",
             justifyContent: "space-between",
             gap: 6,
-            fontSize: 11,
+            fontSize: "var(--text-micro)",
             color: "var(--text-secondary)",
           }}
         >
@@ -146,7 +158,7 @@ export function CanvasMediaCard({ node }: CanvasMediaCardProps) {
         <div style={{ minWidth: 0, flex: 1 }}>
           <div
             style={{
-              fontSize: 13,
+              fontSize: "var(--text-secondary)",
               fontWeight: 600,
               overflow: "hidden",
               textOverflow: "ellipsis",
@@ -155,21 +167,41 @@ export function CanvasMediaCard({ node }: CanvasMediaCardProps) {
           >
             {label}
           </div>
-          <div style={{ fontSize: 10.5, color: "var(--text-muted)", fontFamily: "var(--font-mono)" }}>
+          <div style={{ fontSize: "var(--text-micro)", color: "var(--text-muted)", fontFamily: "var(--font-mono)" }}>
             {node.sizeBytes ? `${formatFileSize(node.sizeBytes)} · ` : ""}
             {src}
           </div>
         </div>
       </div>
-      <div style={{ display: "flex", justifyContent: "flex-end" }}>
+      <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 6 }}>
+        {openError ? (
+          <span
+            style={{
+              fontSize: "var(--text-micro)",
+              color: "var(--status-warn)",
+              overflow: "hidden",
+              textOverflow: "ellipsis",
+              whiteSpace: "nowrap",
+              flex: 1,
+            }}
+            title={openError}
+          >
+            {openError}
+          </span>
+        ) : (
+          <span />
+        )}
         <button
           type="button"
           className="icon-btn bordered"
-          style={{ height: 24, fontSize: 11 }}
+          style={{ height: 26, fontSize: "var(--text-micro)", flexShrink: 0 }}
           onPointerDown={(e) => e.stopPropagation()}
           onClick={(e) => {
             e.stopPropagation();
-            void openAttachmentExternal(src);
+            setOpenError(null);
+            void openAttachmentExternal(src).catch((err) => {
+              setOpenError(err instanceof Error ? err.message : "Failed to open file");
+            });
           }}
         >
           <ExternalLink size={11} /> Open File

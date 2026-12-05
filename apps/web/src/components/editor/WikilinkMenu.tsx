@@ -1,4 +1,4 @@
-import { useEffect, useState } from "react";
+import { useEffect, useRef, useState } from "react";
 import type { Editor } from "@tiptap/react";
 import { FileText, Plus } from "lucide-react";
 import { useVaultStore } from "../../store/useVaultStore";
@@ -20,8 +20,9 @@ export function WikilinkMenu({
   range,
   onClose,
 }: WikilinkMenuProps) {
-  const { notes, createNote } = useVaultStore();
+  const { notes, activeNoteId, folders, createNote } = useVaultStore();
   const [selectedIndex, setSelectedIndex] = useState(0);
+  const menuRef = useRef<HTMLDivElement>(null);
 
   const q = query.trim().toLowerCase();
   const liveNotes = notes.filter((n) => !n.trashedAt);
@@ -34,10 +35,21 @@ export function WikilinkMenu({
     setSelectedIndex(0);
   }, [query, open]);
 
+  useEffect(() => {
+    if (!open || !menuRef.current) return;
+    const activeEl = menuRef.current.querySelector(".affine-menu-item.selected");
+    if (activeEl) {
+      activeEl.scrollIntoView({ block: "nearest" });
+    }
+  }, [selectedIndex, open]);
+
   const insertLink = (title: string, shouldCreate = false) => {
     if (shouldCreate) {
+      const activeFolder =
+        liveNotes.find((n) => n.id === activeNoteId)?.folder ??
+        (folders.includes("Inbox") ? "Inbox" : folders[0] || "Inbox");
       // Create note silently without ripping focus away from the active document
-      createNote("Projects", title, false);
+      createNote(activeFolder, title, false);
     }
     if (range) {
       editor
@@ -80,11 +92,20 @@ export function WikilinkMenu({
 
   if (!open) return null;
 
-  const clampedTop = Math.max(12, Math.min(position.top + 8, window.innerHeight - 280));
+  const vvHeight = window.visualViewport?.height ?? window.innerHeight;
+  const vvTop = window.visualViewport?.offsetTop ?? 0;
+  const menuHeight = Math.min(260, Math.max(150, vvHeight - 80));
+  const spaceBelow = vvTop + vvHeight - (position.top + 8) - 12;
+  const clampedTop =
+    spaceBelow < 160 && position.top - 28 - vvTop > spaceBelow
+      ? Math.max(vvTop + 12, position.top - 28 - Math.min(menuHeight, position.top - 28 - vvTop - 12))
+      : Math.max(vvTop + 12, Math.min(position.top + 8, vvTop + vvHeight - menuHeight - 12));
   const clampedLeft = Math.max(12, Math.min(position.left, window.innerWidth - 280));
 
   return (
     <div
+      ref={menuRef}
+      data-editor-popup="true"
       className="affine-floating-menu"
       style={{
         position: "fixed",
@@ -92,7 +113,7 @@ export function WikilinkMenu({
         left: clampedLeft,
         width: 264,
         maxWidth: "calc(100vw - 24px)",
-        maxHeight: 260,
+        maxHeight: menuHeight,
         overflowY: "auto",
         zIndex: 82,
         padding: 6,
@@ -102,7 +123,7 @@ export function WikilinkMenu({
       <div
         style={{
           padding: "4px 8px",
-          fontSize: 10.5,
+          fontSize: "var(--text-micro)",
           fontWeight: 600,
           textTransform: "uppercase",
           letterSpacing: "0.06em",
@@ -122,9 +143,30 @@ export function WikilinkMenu({
           <span className="affine-menu-icon">
             <FileText size={14} />
           </span>
-          <div style={{ minWidth: 0 }}>
-            <div style={{ fontWeight: 500, fontSize: 12.5, color: "var(--text-primary)" }}>{n.title}</div>
-            <div style={{ fontSize: 11, color: "var(--text-muted)" }}>{n.folder}</div>
+          <div style={{ minWidth: 0, flex: 1 }}>
+            <div
+              style={{
+                fontWeight: 500,
+                fontSize: "var(--text-secondary)",
+                color: "var(--text-primary)",
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+              }}
+            >
+              {n.title}
+            </div>
+            <div
+              style={{
+                fontSize: "var(--text-micro)",
+                color: "var(--text-muted)",
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+              }}
+            >
+              {n.folder}
+            </div>
           </div>
         </button>
       ))}
@@ -139,10 +181,10 @@ export function WikilinkMenu({
             <Plus size={14} />
           </span>
           <div>
-            <div style={{ fontWeight: 500, fontSize: 12.5, color: "var(--accent)" }}>
+            <div style={{ fontWeight: 500, fontSize: "var(--text-secondary)", color: "var(--accent)" }}>
               Create “{query.trim()}”
             </div>
-            <div style={{ fontSize: 11, color: "var(--text-muted)" }}>New vault note</div>
+            <div style={{ fontSize: "var(--text-micro)", color: "var(--text-muted)" }}>New vault note</div>
           </div>
         </button>
       )}

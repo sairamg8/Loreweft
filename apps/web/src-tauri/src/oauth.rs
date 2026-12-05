@@ -164,18 +164,33 @@ fn loreweft_oauth_path() -> Result<PathBuf, String> {
     Ok(loreweft_config_dir()?.join("google_oauth.json"))
 }
 
+fn escape_html(s: &str) -> String {
+    s.replace('&', "&amp;")
+        .replace('<', "&lt;")
+        .replace('>', "&gt;")
+        .replace('"', "&quot;")
+        .replace('\'', "&#39;")
+}
+
 fn write_private_file(path: &PathBuf, content: &str) -> Result<(), String> {
     if let Some(parent) = path.parent() {
         fs::create_dir_all(parent).map_err(|e| format!("Create dir failed: {}", e))?;
     }
     let tmp = path.with_extension("tmp");
     {
-        let mut f = fs::File::create(&tmp).map_err(|e| format!("Create file failed: {}", e))?;
         #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            let _ = f.set_permissions(fs::Permissions::from_mode(0o600));
-        }
+        let mut f = {
+            use std::os::unix::fs::OpenOptionsExt;
+            fs::OpenOptions::new()
+                .create(true)
+                .write(true)
+                .truncate(true)
+                .mode(0o600)
+                .open(&tmp)
+                .map_err(|e| format!("Create file failed: {}", e))?
+        };
+        #[cfg(not(unix))]
+        let mut f = fs::File::create(&tmp).map_err(|e| format!("Create file failed: {}", e))?;
         f.write_all(content.as_bytes())
             .map_err(|e| format!("Write failed: {}", e))?;
         f.sync_all().map_err(|e| format!("Sync failed: {}", e))?;
@@ -421,9 +436,10 @@ fn wait_for_loopback_code(
 
                 let params = parse_query_params(target);
                 if let Some(err) = params.get("error") {
+                    let safe_err = escape_html(err);
                     let html = format!(
                         "<!doctype html><html><body style=\"font-family:system-ui;background:#1b1816;color:#dfd7ca;display:grid;place-items:center;height:100vh;margin:0\"><div style=\"text-align:center\"><h2>Sign-in cancelled</h2><p>{}</p><p>You may close this window.</p></div></body></html>",
-                        err
+                        safe_err
                     );
                     let resp = format!(
                         "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -593,12 +609,15 @@ pub async fn oauth_google_sign_in() -> Result<String, String> {
 }
 
 #[tauri::command]
-pub async fn oauth_google_access_token() -> Result<String, String> {
+pub async fn oauth_google_access_token(force_refresh: Option<bool>) -> Result<String, String> {
     let tokens = load_tokens()
         .ok_or_else(|| "Not signed in to Google Drive. Click 'Sign in with Google' first.".to_string())?;
 
-    // Still valid with 60s safety buffer
-    if !tokens.access_token.is_empty() && tokens.expires_at_ms > now_ms() + 60_000 {
+    // Still valid with 60s safety buffer unless caller forces refresh (e.g., after 401)
+    if !force_refresh.unwrap_or(false)
+        && !tokens.access_token.is_empty()
+        && tokens.expires_at_ms > now_ms() + 60_000
+    {
         return Ok(tokens.access_token);
     }
 
@@ -629,6 +648,11 @@ pub async fn oauth_google_access_token() -> Result<String, String> {
     if !res.status().is_success() {
         let status = res.status();
         let body = res.text().await.unwrap_or_default();
+        if body.contains("invalid_grant") || status.as_u16() == 400 || status.as_u16() == 401 {
+            if let Ok(path) = tokens_path() {
+                let _ = fs::remove_file(path);
+            }
+        }
         return Err(format!("Google token refresh failed ({}): {}", status, body));
     }
 

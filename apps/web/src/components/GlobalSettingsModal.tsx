@@ -1,4 +1,4 @@
-import { useMemo, useState } from "react";
+import { useEffect, useMemo, useState } from "react";
 import {
   AlertTriangle,
   Cloud,
@@ -22,7 +22,14 @@ import {
   THEME_OPTIONS,
   useVaultStore,
 } from "../store/useVaultStore";
-import type { FontPreset } from "../types/vault";
+import type { FontPreset, UiScaleMode } from "../types/vault";
+
+const UI_SCALE_MODES: Array<{ id: UiScaleMode; label: string }> = [
+  { id: "auto", label: "Auto (OS)" },
+  { id: "compact", label: "Compact" },
+  { id: "default", label: "Default" },
+  { id: "large", label: "Large" },
+];
 
 interface GlobalSettingsModalProps {
   open: boolean;
@@ -55,6 +62,13 @@ export function GlobalSettingsModal({
   const [confirmAction, setConfirmAction] = useState<null | "demo" | "reset">(null);
   const [busy, setBusy] = useState(false);
   const [feedback, setFeedback] = useState<string | null>(null);
+
+  useEffect(() => {
+    if (!open) {
+      setConfirmAction(null);
+      setFeedback(null);
+    }
+  }, [open]);
 
   const activeWs = workspaces.find((w) => w.id === activeWorkspaceId) ?? workspaces[0];
   const liveNotes = useMemo(() => selectLiveNotes(notes), [notes]);
@@ -122,24 +136,28 @@ export function GlobalSettingsModal({
     <div className="lw-modal-backdrop" onClick={onClose}>
       <div
         className="lw-modal-card"
+        role="dialog"
+        aria-modal="true"
+        aria-label="Global Settings"
         style={{ maxWidth: 520 }}
         onClick={(e) => e.stopPropagation()}
       >
+        <div className="lw-sheet-handle" aria-hidden="true" />
         {/* Header */}
         <div className="lw-modal-header">
-          <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 650, fontSize: 15 }}>
+          <div style={{ display: "flex", alignItems: "center", gap: 8, fontWeight: 650, fontSize: "var(--text-body)" }}>
             <Settings size={18} style={{ color: "var(--accent)" }} />
             <span>Global Settings</span>
           </div>
           <button className="icon-btn" onClick={onClose} aria-label="Close Global Settings">
-            <X size={16} />
+            <X size={20} />
           </button>
         </div>
 
         {/* 1. Appearance & Typography */}
         <section className="lw-sync-card">
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-            <span style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 600, fontSize: 13 }}>
+            <span style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 600, fontSize: "var(--text-secondary)" }}>
               <Palette size={14} style={{ color: "var(--accent)" }} />
               Appearance &amp; Reading Comfort
             </span>
@@ -150,7 +168,7 @@ export function GlobalSettingsModal({
                 background: "none",
                 border: "none",
                 color: "var(--link)",
-                fontSize: 11.5,
+                fontSize: "var(--text-meta)",
                 cursor: "pointer",
                 display: "inline-flex",
                 alignItems: "center",
@@ -182,7 +200,7 @@ export function GlobalSettingsModal({
                     minWidth: 0,
                   }}
                 >
-                  <span style={{ fontSize: 12, fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                  <span style={{ fontSize: "var(--text-meta)", fontWeight: 600, overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
                     {opt.label}
                   </span>
                   <span
@@ -201,7 +219,7 @@ export function GlobalSettingsModal({
           </div>
 
           <div style={{ display: "grid", gap: 6 }}>
-            <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: 11.5, color: "var(--text-secondary)" }}>
+            <div style={{ display: "flex", alignItems: "center", gap: 6, fontSize: "var(--text-meta)", color: "var(--text-secondary)" }}>
               <Type size={12} /> Font Family
             </div>
             <div className="lw-btn-grid-2">
@@ -213,7 +231,7 @@ export function GlobalSettingsModal({
                     key={key}
                     onClick={() => setTypography({ fontPreset: key })}
                     className={`icon-btn bordered ${active ? "active" : ""}`}
-                    style={{ height: 32, fontSize: 12, fontFamily: preset.cssVar, justifyContent: "center" }}
+                    style={{ height: 32, fontSize: "var(--text-meta)", fontFamily: preset.cssVar, justifyContent: "center" }}
                   >
                     {preset.label}
                   </button>
@@ -223,8 +241,8 @@ export function GlobalSettingsModal({
           </div>
 
           <div className="lw-btn-grid-2" style={{ alignItems: "center" }}>
-            <label style={{ display: "grid", gap: 4, fontSize: 11.5, color: "var(--text-secondary)" }}>
-              <span>Size: {typography.fontSize}px</span>
+            <label style={{ display: "grid", gap: 4, fontSize: "var(--text-meta)", color: "var(--text-secondary)" }}>
+              <span className="lw-tabular">Prose Size: {typography.fontSize}px</span>
               <input
                 type="range"
                 min={14}
@@ -235,8 +253,8 @@ export function GlobalSettingsModal({
                 style={{ width: "100%", accentColor: "var(--accent)" }}
               />
             </label>
-            <label style={{ display: "grid", gap: 4, fontSize: 11.5, color: "var(--text-secondary)" }}>
-              <span>Line Spacing: {typography.lineHeight.toFixed(2)}</span>
+            <label style={{ display: "grid", gap: 4, fontSize: "var(--text-meta)", color: "var(--text-secondary)" }}>
+              <span className="lw-tabular">Line Spacing: {typography.lineHeight.toFixed(2)}</span>
               <input
                 type="range"
                 min={1.45}
@@ -248,21 +266,63 @@ export function GlobalSettingsModal({
               />
             </label>
           </div>
+
+          <div style={{ display: "grid", gap: 6 }}>
+            <div style={{ fontSize: "var(--text-meta)", color: "var(--text-secondary)" }}>
+              UI Chrome Scale (independent of document prose)
+            </div>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(4, minmax(0, 1fr))", gap: 6 }}>
+              {UI_SCALE_MODES.map((opt) => {
+                const active = (typography.uiScale ?? "auto") === opt.id;
+                return (
+                  <button
+                    key={opt.id}
+                    onClick={() => setTypography({ uiScale: opt.id })}
+                    className={`icon-btn bordered ${active ? "active" : ""}`}
+                    style={{ fontSize: "var(--text-micro)", justifyContent: "center" }}
+                  >
+                    {opt.label}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
+
+          <div style={{ display: "grid", gap: 6 }}>
+            <div style={{ fontSize: "var(--text-meta)", color: "var(--text-secondary)" }}>
+              Reading Width
+            </div>
+            <div style={{ display: "grid", gridTemplateColumns: "repeat(3, minmax(0, 1fr))", gap: 6 }}>
+              {(["62ch", "70ch", "100%"] as const).map((w) => {
+                const active = typography.measure === w;
+                return (
+                  <button
+                    key={w}
+                    onClick={() => setTypography({ measure: w })}
+                    className={`icon-btn bordered ${active ? "active" : ""}`}
+                    style={{ fontSize: "var(--text-micro)", justifyContent: "center" }}
+                  >
+                    {w === "62ch" ? "Focused" : w === "70ch" ? "Balanced" : "Wide"}
+                  </button>
+                );
+              })}
+            </div>
+          </div>
         </section>
 
         {/* 2. Workspace & Sync */}
         <section className="lw-sync-card">
-          <div style={{ fontWeight: 600, fontSize: 13 }}>Workspace &amp; Cloud Sync</div>
-          <div style={{ fontSize: 11.5, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+          <div style={{ fontWeight: 600, fontSize: "var(--text-secondary)" }}>Workspace &amp; Cloud Sync</div>
+          <div style={{ fontSize: "var(--text-meta)", color: "var(--text-secondary)", lineHeight: 1.5 }}>
             Active: <strong style={{ color: "var(--text-primary)" }}>{activeWs?.icon} {activeWs?.name}</strong>{" "}
             ({liveNotes.length} notes · {attachments.length} files)
             <br />
-            Runtime: <span style={{ fontFamily: "var(--font-mono)", fontSize: 11 }}>{runtimeLabel}</span>
+            Runtime: <span style={{ fontFamily: "var(--font-mono)", fontSize: "var(--text-micro)" }}>{runtimeLabel}</span>
             {diskVaultPath && (
               <>
                 <br />
                 Path:{" "}
-                <span style={{ fontFamily: "var(--font-mono)", fontSize: 10.5, wordBreak: "break-all" }}>
+                <span style={{ fontFamily: "var(--font-mono)", fontSize: "var(--text-micro)", wordBreak: "break-all" }}>
                   {diskVaultPath}
                 </span>
               </>
@@ -271,18 +331,18 @@ export function GlobalSettingsModal({
           <div className="lw-btn-grid-2">
             <button
               className="icon-btn bordered"
-              style={{ height: 34, width: "100%", fontSize: 12 }}
+              style={{ height: 34, width: "100%", fontSize: "var(--text-meta)" }}
               onClick={() => {
                 onClose();
                 onOpenSync();
               }}
             >
-              <Cloud size={14} /> Drive E2EE Sync
+              <Cloud size={14} /> Google Drive Sync
             </button>
             {isDesktopRuntime() && !isAndroidTauriRuntime() && diskVaultPath ? (
               <button
                 className="icon-btn bordered"
-                style={{ height: 34, width: "100%", fontSize: 12 }}
+                style={{ height: 34, width: "100%", fontSize: "var(--text-meta)" }}
                 onClick={() => void revealActiveWorkspaceInOs()}
               >
                 <FolderOpen size={14} /> Reveal Folder
@@ -294,7 +354,7 @@ export function GlobalSettingsModal({
                   display: "flex",
                   alignItems: "center",
                   justifyContent: "center",
-                  fontSize: 11.5,
+                  fontSize: "var(--text-meta)",
                   color: "var(--text-muted)",
                   borderRadius: 7,
                   border: "1px solid var(--border-subtle)",
@@ -309,18 +369,18 @@ export function GlobalSettingsModal({
         {/* 3. Data & Demo Cleanup */}
         <section className="lw-sync-card">
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-            <span style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 600, fontSize: 13 }}>
+            <span style={{ display: "flex", alignItems: "center", gap: 6, fontWeight: 600, fontSize: "var(--text-secondary)" }}>
               <Sparkles size={14} style={{ color: "var(--status-warn)" }} />
               Data &amp; Demo Cleanup
             </span>
-            <span style={{ fontSize: 11, color: "var(--text-muted)", fontFamily: "var(--font-mono)" }}>
+            <span style={{ fontSize: "var(--text-micro)", color: "var(--text-muted)", fontFamily: "var(--font-mono)" }}>
               {demoStats.total > 0
                 ? `${demoStats.notes} demo notes · ${demoStats.canvasItems} canvas`
                 : "Clean"}
             </span>
           </div>
 
-          <div style={{ fontSize: 12, color: "var(--text-secondary)", lineHeight: 1.5 }}>
+          <div style={{ fontSize: "var(--text-meta)", color: "var(--text-secondary)", lineHeight: 1.5 }}>
             Remove the built-in starter guide notes and sample canvas cards while keeping all of
             your own notes, folders, and uploaded files intact.
           </div>
@@ -336,7 +396,7 @@ export function GlobalSettingsModal({
                 gap: 8,
               }}
             >
-              <div style={{ fontSize: 12, fontWeight: 600, color: "var(--status-warn)", display: "flex", alignItems: "center", gap: 6 }}>
+              <div style={{ fontSize: "var(--text-meta)", fontWeight: 600, color: "var(--status-warn)", display: "flex", alignItems: "center", gap: 6 }}>
                 <AlertTriangle size={14} />
                 Delete {demoStats.notes} demo note(s) and {demoStats.canvasItems} demo canvas item(s)?
               </div>
@@ -359,7 +419,7 @@ export function GlobalSettingsModal({
                     background: "var(--status-warn)",
                     color: "#fff",
                     fontWeight: 600,
-                    fontSize: 12.5,
+                    fontSize: "var(--text-secondary)",
                     cursor: "pointer",
                   }}
                 >
@@ -378,7 +438,7 @@ export function GlobalSettingsModal({
                 gap: 8,
               }}
             >
-              <div style={{ fontSize: 12, fontWeight: 600, color: "var(--carry-t3-fg)", display: "flex", alignItems: "center", gap: 6 }}>
+              <div style={{ fontSize: "var(--text-meta)", fontWeight: 600, color: "var(--carry-t3-fg)", display: "flex", alignItems: "center", gap: 6 }}>
                 <AlertTriangle size={14} />
                 Wipe ALL notes, canvases &amp; files in “{activeWs?.name}”?
               </div>
@@ -401,7 +461,7 @@ export function GlobalSettingsModal({
                     background: "#c83254",
                     color: "#fff",
                     fontWeight: 600,
-                    fontSize: 12.5,
+                    fontSize: "var(--text-secondary)",
                     cursor: "pointer",
                   }}
                 >
@@ -418,7 +478,7 @@ export function GlobalSettingsModal({
                 style={{
                   height: 36,
                   width: "100%",
-                  fontSize: 12,
+                  fontSize: "var(--text-meta)",
                   color: demoStats.total > 0 ? "var(--status-warn)" : "var(--text-muted)",
                   opacity: demoStats.total === 0 ? 0.55 : 1,
                 }}
@@ -432,7 +492,7 @@ export function GlobalSettingsModal({
                 style={{
                   height: 36,
                   width: "100%",
-                  fontSize: 12,
+                  fontSize: "var(--text-meta)",
                   color: "var(--carry-t3-fg)",
                 }}
               >
@@ -447,7 +507,7 @@ export function GlobalSettingsModal({
             style={{
               padding: "9px 12px",
               borderRadius: 9,
-              fontSize: 12,
+              fontSize: "var(--text-meta)",
               lineHeight: 1.45,
               background: "var(--bg-surface)",
               border: "1px solid var(--status-ok)",

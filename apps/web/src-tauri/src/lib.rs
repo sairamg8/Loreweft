@@ -10,7 +10,9 @@ use std::sync::{OnceLock, RwLock};
 use std::time::UNIX_EPOCH;
 
 use base64::Engine as _;
-use loreweft_core::attachments::{list_attachments, mime_from_path, save_attachment, AttachmentMeta};
+use loreweft_core::attachments::{
+    list_attachments, mime_from_path, save_attachment, save_attachment_at_rel_path, AttachmentMeta,
+};
 use loreweft_core::frontmatter::{NoteFrontmatter, ParsedNote};
 use loreweft_core::vault::Vault;
 use serde::{Deserialize, Serialize};
@@ -249,6 +251,7 @@ pub struct VaultSnapshotDto {
     pub boards_json: Option<String>,
     pub canvas_json: Option<String>,
     pub collections_json: Option<String>,
+    pub checkpoints_json: Option<String>,
     pub attachments: Vec<AttachmentDto>,
 }
 
@@ -460,6 +463,7 @@ fn vault_open(
     let boards_json = fs::read_to_string(meta_dir.join("boards.json")).ok();
     let canvas_json = fs::read_to_string(meta_dir.join("canvas.json")).ok();
     let collections_json = fs::read_to_string(meta_dir.join("collections.json")).ok();
+    let checkpoints_json = fs::read_to_string(meta_dir.join("checkpoints.json")).ok();
 
     let att_dir = attachments_dir.unwrap_or_else(|| "Assets".to_string());
     let folders = vault
@@ -482,6 +486,7 @@ fn vault_open(
         boards_json,
         canvas_json,
         collections_json,
+        checkpoints_json,
         attachments,
     })
 }
@@ -606,6 +611,17 @@ fn vault_save_canvas(vault_path: String, canvas_json: String) -> Result<(), Stri
 }
 
 #[tauri::command]
+fn vault_save_checkpoints(vault_path: String, checkpoints_json: String) -> Result<(), String> {
+    let vault = Vault::open(&vault_path).map_err(|e| format!("Failed to open vault: {:?}", e))?;
+    vault
+        .write_bytes_atomic(
+            Path::new(".loreweft/checkpoints.json"),
+            checkpoints_json.as_bytes(),
+        )
+        .map_err(|e| format!("Failed to save checkpoints: {:?}", e))
+}
+
+#[tauri::command]
 fn vault_save_attachment_bytes(
     vault_path: String,
     attachments_dir: String,
@@ -618,6 +634,21 @@ fn vault_save_attachment_bytes(
         .map_err(|e| format!("Invalid base64 payload: {}", e))?;
     let meta = save_attachment(&vault, &attachments_dir, &file_name, &bytes)
         .map_err(|e| format!("Failed to save attachment: {:?}", e))?;
+    Ok(AttachmentDto::from(meta))
+}
+
+#[tauri::command]
+fn vault_save_attachment_at_rel_path(
+    vault_path: String,
+    rel_path: String,
+    bytes_b64: String,
+) -> Result<AttachmentDto, String> {
+    let vault = Vault::open(&vault_path).map_err(|e| format!("Failed to open vault: {:?}", e))?;
+    let bytes = base64::engine::general_purpose::STANDARD
+        .decode(bytes_b64.as_bytes())
+        .map_err(|e| format!("Invalid base64 payload: {}", e))?;
+    let meta = save_attachment_at_rel_path(&vault, &rel_path, &bytes)
+        .map_err(|e| format!("Failed to save attachment at path: {:?}", e))?;
     Ok(AttachmentDto::from(meta))
 }
 
@@ -669,7 +700,7 @@ fn vault_delete_attachment(vault_path: String, rel_path: String) -> Result<(), S
 }
 
 #[tauri::command]
-fn vault_open_attachment_external(vault_path: String, rel_path: String) -> Result<(), String> {
+fn vault_open_attachment_external(vault_path: String, rel_path: String) -> Result<String, String> {
     let vault = Vault::open(&vault_path).map_err(|e| format!("Failed to open vault: {:?}", e))?;
     let full = vault
         .resolve_safe_path(Path::new(&rel_path))
@@ -677,7 +708,9 @@ fn vault_open_attachment_external(vault_path: String, rel_path: String) -> Resul
     if !full.exists() {
         return Err("Attachment file does not exist on disk".to_string());
     }
-    open_path_in_os(&full)
+    #[cfg(not(any(target_os = "android", target_os = "ios")))]
+    open_path_in_os(&full)?;
+    Ok(full.to_string_lossy().to_string())
 }
 
 #[cfg_attr(mobile, tauri::mobile_entry_point)]
@@ -695,7 +728,7 @@ pub fn run() {
                 tauri::http::Response::builder()
                     .status(status)
                     .header("Content-Type", "text/plain; charset=utf-8")
-                    .header("Access-Control-Allow-Origin", "*")
+                    .header("X-Content-Type-Options", "nosniff")
                     .body(msg.as_bytes().to_vec())
                     .unwrap()
             };
@@ -705,9 +738,15 @@ pub fn run() {
             };
 
             let raw_path = request.uri().path().trim_start_matches('/');
-            let decoded = percent_decode(raw_path);
+            let decoded = percent_decode(raw_path).trim_start_matches("./").to_string();
             if decoded.is_empty() {
                 return build_error(400, "Empty asset path");
+            }
+            if decoded.starts_with('.')
+                || decoded.split(['/', '\\']).any(|seg| seg.starts_with('.'))
+                || decoded.to_ascii_lowercase().ends_with(".md")
+            {
+                return build_error(403, "Forbidden path");
             }
 
             let Ok(vault) = Vault::open(&vault_root) else {
@@ -721,13 +760,15 @@ pub fn run() {
             };
 
             let mime = mime_from_path(&full_path);
-            tauri::http::Response::builder()
+            let mut resp = tauri::http::Response::builder()
                 .status(200)
                 .header("Content-Type", mime)
-                .header("Access-Control-Allow-Origin", "*")
-                .header("Cache-Control", "public, max-age=3600")
-                .body(bytes)
-                .unwrap()
+                .header("X-Content-Type-Options", "nosniff")
+                .header("Cache-Control", "no-cache");
+            if mime == "image/svg+xml" {
+                resp = resp.header("Content-Security-Policy", "sandbox");
+            }
+            resp.body(bytes).unwrap()
         })
         .setup(move |app| {
             if let Ok(data_dir) = app.path().app_data_dir() {
@@ -779,10 +820,14 @@ pub fn run() {
                     .on_menu_event(|app, event| match event.id().as_ref() {
                         "show" => toggle_main_window(app),
                         "quit" => {
+                            if let Some(win) = app.get_webview_window("main") {
+                                let _ = win.eval("window.__loreweftFlushPendingWrites && window.__loreweftFlushPendingWrites()");
+                            }
                             #[cfg(unix)]
                             if let Some(p) = instance_socket_path() {
                                 let _ = fs::remove_file(p);
                             }
+                            std::thread::sleep(std::time::Duration::from_millis(120));
                             app.exit(0);
                         }
                         _ => {}
@@ -836,7 +881,9 @@ pub fn run() {
             vault_save_boards,
             vault_save_collections,
             vault_save_canvas,
+            vault_save_checkpoints,
             vault_save_attachment_bytes,
+            vault_save_attachment_at_rel_path,
             vault_import_attachment_file,
             vault_read_attachment_b64,
             vault_list_attachments,

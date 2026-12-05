@@ -1,8 +1,10 @@
 /**
- * Client-Side E2EE + Google Drive (`appDataFolder`) Cross-Device Sync Engine.
+ * Google Drive Cross-Device Sync Engine with Optional Client-Side E2EE.
  *
- * - Per-workspace encrypted snapshots: `loreweft-ws-<workspaceId>.enc.json`
- * - Content-addressed encrypted binary blobs: `loreweft-blob-<sha256>.enc`
+ * - Default (no password set): Automatic sync & push using `alg: "NONE"` envelopes.
+ * - Optional password set (6+ chars): PBKDF2-SHA256 + AES-256-GCM (`alg: "AES-256-GCM"`).
+ * - Per-workspace snapshots: `loreweft-ws-<workspaceId>.enc.json`
+ * - Content-addressed binary blobs: `loreweft-blob-<sha256>.enc`
  * - Safe 3-way note merging with conflict copy preservation (never blindly overwrites offline edits).
  */
 
@@ -22,6 +24,42 @@ export interface EncryptedEnvelope {
   ivB64: string;
   ciphertextB64: string;
   updatedAt: number;
+}
+
+export interface PlainVaultEnvelope<T = unknown> {
+  version: 1;
+  alg: "NONE";
+  payload: T;
+  updatedAt: number;
+}
+
+export type VaultSyncEnvelope<T = unknown> = EncryptedEnvelope | PlainVaultEnvelope<T>;
+
+export interface PlainBlobEnvelope {
+  version: 1;
+  alg: "NONE";
+  dataB64: string;
+  updatedAt: number;
+}
+
+export type BlobSyncEnvelope = EncryptedEnvelope | PlainBlobEnvelope;
+
+export class PassphraseRequiredError extends Error {
+  readonly code = "PASSPHRASE_REQUIRED";
+  constructor(
+    message = "This Google Drive workspace is protected with a password. Enter your vault password in Sync settings to unlock automatic sync."
+  ) {
+    super(message);
+    this.name = "PassphraseRequiredError";
+  }
+}
+
+export class WrongPassphraseError extends Error {
+  readonly code = "WRONG_PASSPHRASE";
+  constructor(message = "Wrong vault password or corrupted encrypted payload.") {
+    super(message);
+    this.name = "WrongPassphraseError";
+  }
 }
 
 export function getWorkspaceSnapshotFilename(workspaceId: string): string {
@@ -89,12 +127,19 @@ export async function decryptBytesPayload(
   const iv = base64ToBytes(envelope.ivB64);
   const ciphertext = base64ToBytes(envelope.ciphertextB64);
   const key = await deriveKey(passphrase, salt, envelope.iterations);
-  const plainBuf = await crypto.subtle.decrypt(
-    { name: "AES-GCM", iv: iv as BufferSource },
-    key,
-    ciphertext as BufferSource
-  );
-  return new Uint8Array(plainBuf);
+  try {
+    const plainBuf = await crypto.subtle.decrypt(
+      { name: "AES-GCM", iv: iv as BufferSource },
+      key,
+      ciphertext as BufferSource
+    );
+    return new Uint8Array(plainBuf);
+  } catch (err) {
+    if (err instanceof DOMException && err.name === "OperationError") {
+      throw new WrongPassphraseError();
+    }
+    throw err;
+  }
 }
 
 export async function encryptVaultPayload(
@@ -111,6 +156,45 @@ export async function decryptVaultPayload<T>(
 ): Promise<T> {
   const plainBytes = await decryptBytesPayload(envelope, passphrase);
   return JSON.parse(new TextDecoder().decode(plainBytes)) as T;
+}
+
+export async function packVaultEnvelope<T>(
+  payload: T,
+  passphrase: string
+): Promise<VaultSyncEnvelope<T>> {
+  const cleanPass = passphrase.trim();
+  if (cleanPass.length >= 6) {
+    return encryptVaultPayload(payload, cleanPass);
+  }
+  if (cleanPass.length === 0) {
+    return {
+      version: 1,
+      alg: "NONE",
+      payload,
+      updatedAt: Date.now(),
+    };
+  }
+  throw new Error(
+    "Passphrase must be at least 6 characters, or leave empty for automatic Drive sync."
+  );
+}
+
+export async function unpackVaultEnvelope<T>(
+  envelope: VaultSyncEnvelope<T>,
+  passphrase: string
+): Promise<{ payload: T; encrypted: boolean }> {
+  if (envelope && envelope.alg === "NONE") {
+    return { payload: envelope.payload, encrypted: false };
+  }
+  if (envelope && envelope.alg === "AES-256-GCM") {
+    const cleanPass = passphrase.trim();
+    if (cleanPass.length < 6) {
+      throw new PassphraseRequiredError();
+    }
+    const payload = await decryptVaultPayload<T>(envelope, cleanPass);
+    return { payload, encrypted: true };
+  }
+  throw new Error("Unsupported Google Drive snapshot format.");
 }
 
 async function ensureDriveSyncFolderId(accessToken: string): Promise<string | null> {
@@ -144,7 +228,12 @@ async function ensureDriveSyncFolderId(accessToken: string): Promise<string | nu
 async function findDriveFileLocation(
   accessToken: string,
   filename: string
-): Promise<{ fileId: string | null; useAppData: boolean; parentFolderId: string | null }> {
+): Promise<{
+  fileId: string | null;
+  useAppData: boolean;
+  parentFolderId: string | null;
+  modifiedTime: string | null;
+}> {
   const qDrive = encodeURIComponent(`name='${filename}' and trashed=false`);
   const driveRes = await fetch(
     `${DRIVE_FILES_API}?spaces=drive&q=${qDrive}&orderBy=modifiedTime desc&fields=files(id,modifiedTime)`,
@@ -152,9 +241,16 @@ async function findDriveFileLocation(
   );
 
   if (driveRes.ok) {
-    const data = (await driveRes.json()) as { files?: Array<{ id: string }> };
+    const data = (await driveRes.json()) as {
+      files?: Array<{ id: string; modifiedTime?: string }>;
+    };
     if (data.files?.[0]?.id) {
-      return { fileId: data.files[0].id, useAppData: false, parentFolderId: null };
+      return {
+        fileId: data.files[0].id,
+        useAppData: false,
+        parentFolderId: null,
+        modifiedTime: data.files[0].modifiedTime ?? null,
+      };
     }
     // Check legacy appDataFolder in case an earlier Desktop snapshot exists there
     const qApp = encodeURIComponent(
@@ -165,13 +261,25 @@ async function findDriveFileLocation(
       { headers: { Authorization: `Bearer ${accessToken}` } }
     );
     if (appRes.ok) {
-      const appData = (await appRes.json()) as { files?: Array<{ id: string }> };
+      const appData = (await appRes.json()) as {
+        files?: Array<{ id: string; modifiedTime?: string }>;
+      };
       if (appData.files?.[0]?.id) {
-        return { fileId: appData.files[0].id, useAppData: true, parentFolderId: "appDataFolder" };
+        return {
+          fileId: appData.files[0].id,
+          useAppData: true,
+          parentFolderId: "appDataFolder",
+          modifiedTime: appData.files[0].modifiedTime ?? null,
+        };
       }
     }
     const folderId = await ensureDriveSyncFolderId(accessToken);
-    return { fileId: null, useAppData: !folderId, parentFolderId: folderId };
+    return {
+      fileId: null,
+      useAppData: !folderId,
+      parentFolderId: folderId,
+      modifiedTime: null,
+    };
   }
 
   // Fallback to appDataFolder if token only carries drive.appdata
@@ -183,11 +291,14 @@ async function findDriveFileLocation(
     { headers: { Authorization: `Bearer ${accessToken}` } }
   );
   if (!appRes.ok) throw new Error(`Drive lookup failed (${appRes.status})`);
-  const appData = (await appRes.json()) as { files?: Array<{ id: string }> };
+  const appData = (await appRes.json()) as {
+    files?: Array<{ id: string; modifiedTime?: string }>;
+  };
   return {
     fileId: appData.files?.[0]?.id ?? null,
     useAppData: true,
     parentFolderId: "appDataFolder",
+    modifiedTime: appData.files?.[0]?.modifiedTime ?? null,
   };
 }
 
@@ -195,20 +306,39 @@ async function upsertDriveJsonFile(
   accessToken: string,
   filename: string,
   jsonBody: string
-): Promise<{ fileId: string }> {
-  const loc = await findDriveFileLocation(accessToken, filename);
+): Promise<{ fileId: string; modifiedTime: string | null }> {
+  let loc = await findDriveFileLocation(accessToken, filename);
+
+  // If the file currently only lives in legacy appDataFolder but we now have drive.file
+  // ("Loreweft Sync" folder) access, create a copy in Loreweft Sync so Android & Desktop share it.
+  if (loc.useAppData && loc.fileId) {
+    const syncFolderId = await ensureDriveSyncFolderId(accessToken).catch(() => null);
+    if (syncFolderId) {
+      loc = { fileId: null, useAppData: false, parentFolderId: syncFolderId, modifiedTime: null };
+    }
+  }
 
   if (loc.fileId) {
-    const res = await fetch(`${DRIVE_UPLOAD_API}/${loc.fileId}?uploadType=media`, {
-      method: "PATCH",
-      headers: {
-        Authorization: `Bearer ${accessToken}`,
-        "Content-Type": "application/json",
-      },
-      body: jsonBody,
-    });
+    const res = await fetch(
+      `${DRIVE_UPLOAD_API}/${loc.fileId}?uploadType=media&fields=id,modifiedTime`,
+      {
+        method: "PATCH",
+        headers: {
+          Authorization: `Bearer ${accessToken}`,
+          "Content-Type": "application/json",
+        },
+        body: jsonBody,
+      }
+    );
     if (!res.ok) throw new Error(`Drive update failed (${res.status})`);
-    return { fileId: loc.fileId };
+    const updated = (await res.json().catch(() => ({}))) as {
+      id?: string;
+      modifiedTime?: string;
+    };
+    return {
+      fileId: updated.id ?? loc.fileId,
+      modifiedTime: updated.modifiedTime ?? null,
+    };
   }
 
   const boundary = "loreweft_e2ee_boundary";
@@ -226,7 +356,7 @@ async function upsertDriveJsonFile(
     `--${boundary}\r\nContent-Type: application/json\r\n\r\n${jsonBody}\r\n` +
     `--${boundary}--`;
 
-  const res = await fetch(`${DRIVE_UPLOAD_API}?uploadType=multipart&fields=id`, {
+  const res = await fetch(`${DRIVE_UPLOAD_API}?uploadType=multipart&fields=id,modifiedTime`, {
     method: "POST",
     headers: {
       Authorization: `Bearer ${accessToken}`,
@@ -235,31 +365,45 @@ async function upsertDriveJsonFile(
     body: multipart,
   });
   if (!res.ok) throw new Error(`Drive create failed (${res.status})`);
-  const created = (await res.json()) as { id: string };
-  return { fileId: created.id };
+  const created = (await res.json()) as { id: string; modifiedTime?: string };
+  return { fileId: created.id, modifiedTime: created.modifiedTime ?? null };
+}
+
+export async function getRemoteWorkspaceSyncMeta(
+  accessToken: string,
+  workspaceId = "default"
+): Promise<{ fileId: string | null; modifiedTime: string | null }> {
+  const primaryName = getWorkspaceSnapshotFilename(workspaceId);
+  let loc = await findDriveFileLocation(accessToken, primaryName);
+  if (!loc.fileId && workspaceId === "ws_default") {
+    loc = await findDriveFileLocation(accessToken, LEGACY_SNAPSHOT_FILENAME);
+  }
+  return { fileId: loc.fileId, modifiedTime: loc.modifiedTime };
 }
 
 /**
- * Pushes an E2EE-encrypted workspace snapshot envelope to Google Drive.
+ * Pushes a workspace snapshot envelope (AES-256-GCM or unencrypted `alg: "NONE"`) to Google Drive.
  */
-export async function pushEncryptedVaultToDrive(
+export async function pushEncryptedVaultToDrive<T = unknown>(
   accessToken: string,
-  envelope: EncryptedEnvelope,
+  envelope: VaultSyncEnvelope<T>,
   workspaceId = "default"
-): Promise<{ fileId: string }> {
+): Promise<{ fileId: string; modifiedTime: string | null }> {
   const filename = getWorkspaceSnapshotFilename(workspaceId);
   return upsertDriveJsonFile(accessToken, filename, JSON.stringify(envelope));
 }
 
+export const pushVaultSnapshotToDrive = pushEncryptedVaultToDrive;
+
 /**
- * Pulls and decrypts a workspace snapshot from Google Drive
+ * Pulls and unpacks a workspace snapshot from Google Drive, preserving encryption metadata
  * (with automatic fallback to legacy single-vault filename for smooth upgrades).
  */
-export async function pullEncryptedVaultFromDrive<T>(
+export async function pullVaultFromDrive<T>(
   accessToken: string,
   passphrase: string,
   workspaceId = "default"
-): Promise<T | null> {
+): Promise<{ payload: T; encrypted: boolean; modifiedTime: string | null } | null> {
   const primaryName = getWorkspaceSnapshotFilename(workspaceId);
   let loc = await findDriveFileLocation(accessToken, primaryName);
   if (!loc.fileId && workspaceId === "ws_default") {
@@ -271,32 +415,70 @@ export async function pullEncryptedVaultFromDrive<T>(
     headers: { Authorization: `Bearer ${accessToken}` },
   });
   if (!res.ok) throw new Error(`Drive download failed (${res.status})`);
-  const envelope = (await res.json()) as EncryptedEnvelope;
-  return decryptVaultPayload<T>(envelope, passphrase);
+  const envelope = (await res.json()) as VaultSyncEnvelope<T>;
+  const unpacked = await unpackVaultEnvelope<T>(envelope, passphrase);
+  return {
+    payload: unpacked.payload,
+    encrypted: unpacked.encrypted,
+    modifiedTime: loc.modifiedTime,
+  };
 }
 
 /**
- * Uploads a content-addressed encrypted binary blob (`loreweft-blob-<sha256>.enc`)
- * if it does not already exist in Google Drive (deduplicated).
+ * Pulls and unpacks a workspace snapshot payload from Google Drive.
+ */
+export async function pullEncryptedVaultFromDrive<T>(
+  accessToken: string,
+  passphrase: string,
+  workspaceId = "default"
+): Promise<T | null> {
+  const res = await pullVaultFromDrive<T>(accessToken, passphrase, workspaceId);
+  return res?.payload ?? null;
+}
+
+/**
+ * Uploads a content-addressed binary blob (`loreweft-blob-<sha256>.enc`)
+ * if it does not already exist in Google Drive (or overwrites when `forceOverwrite` is set).
+ * Encrypts with AES-256-GCM if a 6+ char passphrase is provided; otherwise uses `alg: "NONE"`.
  */
 export async function pushEncryptedBlobToDrive(
   accessToken: string,
   hash: string,
   bytes: Uint8Array,
-  passphrase: string
+  passphrase: string,
+  opts?: { forceOverwrite?: boolean }
 ): Promise<{ skipped: boolean }> {
   const filename = getEncryptedBlobFilename(hash);
-  const existing = await findDriveFileLocation(accessToken, filename);
-  if (existing.fileId) {
-    return { skipped: true };
+  if (!opts?.forceOverwrite) {
+    const existing = await findDriveFileLocation(accessToken, filename);
+    if (existing.fileId) {
+      return { skipped: true };
+    }
   }
-  const envelope = await encryptBytesPayload(bytes, passphrase);
+  const cleanPass = passphrase.trim();
+  let envelope: BlobSyncEnvelope;
+  if (cleanPass.length >= 6) {
+    envelope = await encryptBytesPayload(bytes, cleanPass);
+  } else if (cleanPass.length === 0) {
+    envelope = {
+      version: 1,
+      alg: "NONE",
+      dataB64: bytesToBase64(bytes),
+      updatedAt: Date.now(),
+    };
+  } else {
+    throw new Error(
+      "Passphrase must be at least 6 characters, or leave empty for automatic Drive sync."
+    );
+  }
   await upsertDriveJsonFile(accessToken, filename, JSON.stringify(envelope));
   return { skipped: false };
 }
 
+export const pushBlobToDrive = pushEncryptedBlobToDrive;
+
 /**
- * Downloads and decrypts a content-addressed binary blob from Google Drive.
+ * Downloads and decodes (or decrypts) a content-addressed binary blob from Google Drive.
  */
 export async function pullEncryptedBlobFromDrive(
   accessToken: string,
@@ -310,18 +492,31 @@ export async function pullEncryptedBlobFromDrive(
     headers: { Authorization: `Bearer ${accessToken}` },
   });
   if (!res.ok) throw new Error(`Drive blob download failed (${res.status})`);
-  const envelope = (await res.json()) as EncryptedEnvelope;
-  return decryptBytesPayload(envelope, passphrase);
+  const envelope = (await res.json()) as BlobSyncEnvelope;
+  if (envelope && envelope.alg === "NONE") {
+    return base64ToBytes(envelope.dataB64);
+  }
+  if (envelope && envelope.alg === "AES-256-GCM") {
+    const cleanPass = passphrase.trim();
+    if (cleanPass.length < 6) {
+      throw new PassphraseRequiredError();
+    }
+    return decryptBytesPayload(envelope, cleanPass);
+  }
+  throw new Error("Unsupported Google Drive blob format.");
 }
 
+export const pullBlobFromDrive = pullEncryptedBlobFromDrive;
+
 /**
- * Safe 3-way merge for notes: preserves offline edits on both sides and creates
- * explicit conflict copies whenever both local and remote changed the same note since last sync.
+ * Safe 3-way merge for notes: preserves offline edits on both sides, respects deletion tombstones,
+ * and creates explicit conflict copies whenever both local and remote changed the same note since last sync.
  */
 export function mergeNotesSafely(
   localNotes: VaultNote[],
   remoteNotes: VaultNote[],
-  lastSyncedAt: number | null
+  lastSyncedAt: number | null,
+  deletedTombstones: Record<string, number> = {}
 ): { merged: VaultNote[]; conflictCount: number } {
   const byId = new Map<string, VaultNote>();
   const conflicts: VaultNote[] = [];
@@ -332,8 +527,12 @@ export function mergeNotesSafely(
   }
 
   for (const rn of remoteNotes) {
+    const deletedAt = deletedTombstones[rn.id];
     const ln = byId.get(rn.id);
     if (!ln) {
+      if (deletedAt && rn.updatedAt <= deletedAt) {
+        continue;
+      }
       byId.set(rn.id, rn);
       continue;
     }
@@ -343,6 +542,10 @@ export function mergeNotesSafely(
       ln.body === rn.body &&
       ln.folder === rn.folder &&
       ln.status === rn.status &&
+      (ln.icon ?? "") === (rn.icon ?? "") &&
+      Boolean(ln.favorite) === Boolean(rn.favorite) &&
+      JSON.stringify(ln.tags) === JSON.stringify(rn.tags) &&
+      JSON.stringify(ln.properties ?? {}) === JSON.stringify(rn.properties ?? {}) &&
       Boolean(ln.trashedAt) === Boolean(rn.trashedAt);
 
     if (sameContent) {

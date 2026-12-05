@@ -16,7 +16,26 @@ import {
   resolveAssetUrl,
   resolveAssetUrlSync,
 } from "../../lib/assetResolver";
+import { isAndroidTauriRuntime } from "../../lib/nativeVault";
 import { useVaultStore } from "../../store/useVaultStore";
+
+function isSafeMediaSrc(raw: string): boolean {
+  const s = raw.trim().toLowerCase();
+  if (!s) return false;
+  if (s.startsWith("javascript:") || s.startsWith("vbscript:")) return false;
+  if (s.startsWith("data:text/html") || s.startsWith("data:image/svg+xml")) return false;
+  return true;
+}
+
+function isSafePdfIframeUrl(url: string | null): boolean {
+  if (!url) return false;
+  const s = url.trim().toLowerCase();
+  return (
+    s.startsWith("blob:") ||
+    s.startsWith("loreweft-asset:") ||
+    s.startsWith("http://loreweft-asset.localhost/")
+  );
+}
 
 function MediaAttachmentView({ node, updateAttributes, deleteNode, selected }: NodeViewProps) {
   const src = String(node.attrs.src ?? "");
@@ -97,7 +116,7 @@ function MediaAttachmentView({ node, updateAttributes, deleteNode, selected }: N
                 }}
               />
             ) : (
-              <div style={{ padding: 24, fontSize: 12.5, color: "var(--text-muted)" }}>
+              <div style={{ padding: 24, fontSize: "var(--text-secondary)", color: "var(--text-muted)" }}>
                 Missing image: {src}
               </div>
             )}
@@ -126,7 +145,7 @@ function MediaAttachmentView({ node, updateAttributes, deleteNode, selected }: N
                     border: "none",
                     borderRadius: 5,
                     padding: "2px 6px",
-                    fontSize: 10.5,
+                    fontSize: "var(--text-micro)",
                     cursor: "pointer",
                     background: width === pct ? "var(--accent)" : "transparent",
                     color: "#fff",
@@ -171,7 +190,7 @@ function MediaAttachmentView({ node, updateAttributes, deleteNode, selected }: N
               </button>
             </div>
           </div>
-          <figcaption style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+          <figcaption style={{ fontSize: "var(--text-meta)", color: "var(--text-muted)" }}>
             {fileName}
           </figcaption>
         </figure>
@@ -187,7 +206,7 @@ function MediaAttachmentView({ node, updateAttributes, deleteNode, selected }: N
           }}
         >
           <div style={{ display: "flex", alignItems: "center", justifyContent: "space-between", gap: 8 }}>
-            <span style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 13, fontWeight: 500 }}>
+            <span style={{ display: "flex", alignItems: "center", gap: 8, fontSize: "var(--text-secondary)", fontWeight: 500 }}>
               <FileAudio size={15} style={{ color: "var(--accent)" }} />
               <span>{fileName}</span>
             </span>
@@ -203,7 +222,7 @@ function MediaAttachmentView({ node, updateAttributes, deleteNode, selected }: N
           {resolvedUrl ? (
             <audio controls src={resolvedUrl} style={{ width: "100%", height: 36 }} />
           ) : (
-            <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>Audio file unavailable: {src}</div>
+            <div style={{ fontSize: "var(--text-meta)", color: "var(--text-muted)" }}>Audio file unavailable: {src}</div>
           )}
         </div>
       ) : kind === "video" ? (
@@ -218,9 +237,9 @@ function MediaAttachmentView({ node, updateAttributes, deleteNode, selected }: N
           {resolvedUrl ? (
             <video controls src={resolvedUrl} style={{ width: "100%", maxHeight: 440, display: "block" }} />
           ) : (
-            <div style={{ padding: 18, fontSize: 12, color: "var(--text-muted)" }}>Video unavailable: {src}</div>
+            <div style={{ padding: 18, fontSize: "var(--text-meta)", color: "var(--text-muted)" }}>Video unavailable: {src}</div>
           )}
-          <div style={{ padding: "8px 12px", display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: 12 }}>
+          <div style={{ padding: "8px 12px", display: "flex", alignItems: "center", justifyContent: "space-between", fontSize: "var(--text-meta)" }}>
             <span style={{ display: "flex", alignItems: "center", gap: 6, color: "var(--text-secondary)" }}>
               <FileVideo size={14} style={{ color: "var(--accent)" }} /> {fileName}
             </span>
@@ -261,7 +280,7 @@ function MediaAttachmentView({ node, updateAttributes, deleteNode, selected }: N
             <div style={{ minWidth: 0 }}>
               <div
                 style={{
-                  fontSize: 13.5,
+                  fontSize: "var(--text-secondary)",
                   fontWeight: 550,
                   overflow: "hidden",
                   textOverflow: "ellipsis",
@@ -270,7 +289,7 @@ function MediaAttachmentView({ node, updateAttributes, deleteNode, selected }: N
               >
                 {fileName}
               </div>
-              <div style={{ fontSize: 11, color: "var(--text-muted)", fontFamily: "var(--font-mono)" }}>
+              <div style={{ fontSize: "var(--text-micro)", color: "var(--text-muted)", fontFamily: "var(--font-mono)" }}>
                 {src}
               </div>
             </div>
@@ -281,7 +300,7 @@ function MediaAttachmentView({ node, updateAttributes, deleteNode, selected }: N
               <button
                 type="button"
                 className="icon-btn bordered"
-                style={{ fontSize: 11.5 }}
+                style={{ fontSize: "var(--text-meta)" }}
                 onClick={() => setLightboxOpen(true)}
               >
                 Preview
@@ -290,7 +309,7 @@ function MediaAttachmentView({ node, updateAttributes, deleteNode, selected }: N
             <button
               type="button"
               className="icon-btn bordered"
-              style={{ fontSize: 11.5 }}
+              style={{ fontSize: "var(--text-meta)" }}
               onClick={() => void openAttachmentExternal(src)}
               title="Open file"
             >
@@ -344,7 +363,7 @@ function MediaAttachmentView({ node, updateAttributes, deleteNode, selected }: N
                 justifyContent: "space-between",
                 alignItems: "center",
                 gap: 12,
-                fontSize: 12.5,
+                fontSize: "var(--text-secondary)",
               }}
             >
               <span style={{ fontWeight: 500 }}>{fileName}</span>
@@ -357,11 +376,31 @@ function MediaAttachmentView({ node, updateAttributes, deleteNode, selected }: N
               </button>
             </div>
             {kind === "pdf" ? (
-              <iframe
-                src={resolvedUrl}
-                title={fileName}
-                style={{ width: "100%", flex: 1, border: "none", background: "#fff" }}
-              />
+              isAndroidTauriRuntime() || !isSafePdfIframeUrl(resolvedUrl) ? (
+                <div style={{ padding: 28, display: "grid", gap: 12, placeItems: "center", textAlign: "center" }}>
+                  <FileText size={32} style={{ color: "var(--accent)" }} />
+                  <div style={{ fontSize: "var(--text-secondary)", color: "var(--text-secondary)" }}>
+                    {isAndroidTauriRuntime()
+                      ? "Android WebView opens PDFs in your device PDF viewer."
+                      : "External or untrusted PDF URL — open externally to view."}
+                  </div>
+                  <button
+                    type="button"
+                    className="icon-btn bordered active"
+                    onClick={() => void openAttachmentExternal(src)}
+                    style={{ padding: "0 16px" }}
+                  >
+                    <ExternalLink size={14} /> Open PDF
+                  </button>
+                </div>
+              ) : (
+                <iframe
+                  src={resolvedUrl ?? undefined}
+                  title={fileName}
+                  sandbox=""
+                  style={{ width: "100%", flex: 1, border: "none", background: "#fff" }}
+                />
+              )
             ) : (
               <img
                 src={resolvedUrl}
@@ -397,8 +436,9 @@ export const MediaAttachment = Node.create({
         tag: "div[data-media-attachment]",
         getAttrs: (el) => {
           const dom = el as HTMLElement;
+          const rawSrc = dom.getAttribute("data-src") || "";
           return {
-            src: dom.getAttribute("data-src") || "",
+            src: isSafeMediaSrc(rawSrc) ? rawSrc : "",
             alt: dom.getAttribute("data-alt") || "",
             kind: dom.getAttribute("data-kind") || "file",
             width: Number(dom.getAttribute("data-width") || 100),

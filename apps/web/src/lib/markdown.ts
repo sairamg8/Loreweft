@@ -12,10 +12,13 @@ export function extractWikilinks(markdown: string): string[] {
   const stripped = markdown
     .replace(/```[\s\S]*?```/g, "")
     .replace(/`[^`\n]*`/g, "");
-  const regex = /\[\[([^\]|#]+)(?:#[^\]|]+)?(?:\|[^\]]+)?\]\]/g;
+  const regex = /\[\[([^\]|#\n]+)(?:#[^\]|\n]+)?(?:\|[^\]\n]+)?\]\]/g;
   const results: string[] = [];
   let match: RegExpExecArray | null;
   while ((match = regex.exec(stripped)) !== null) {
+    if (match.index > 0 && stripped[match.index - 1] === "!") {
+      continue;
+    }
     const target = match[1].trim();
     if (target) results.push(target);
   }
@@ -27,25 +30,40 @@ export function extractHeadings(markdown: string): ExtractedHeading[] {
   const out: ExtractedHeading[] = [];
   let inCode = false;
   lines.forEach((line, lineIndex) => {
-    if (line.trim().startsWith("```")) {
+    if (line.trim().startsWith("```") || line.trim().startsWith("~~~")) {
       inCode = !inCode;
       return;
     }
     if (inCode) return;
-    const m = line.match(/^(#{1,3})\s+(.+)$/);
+    const m = line.match(/^(#{1,6})\s+(.+)$/);
     if (m) {
-      out.push({ level: m[1].length, text: m[2].trim(), lineIndex });
+      const cleanText = m[2]
+        .replace(/\[\[([^\]|]+)\|([^\]]+)\]\]/g, "$2")
+        .replace(/\[\[([^\]]+)\]\]/g, "$1")
+        .replace(/!\[([^\]]*)\]\([^)]+\)/g, "$1")
+        .replace(/\[([^\]]+)\]\([^)]+\)/g, "$1")
+        .replace(/(`|\*\*|__|~~|==|\*|_)/g, "")
+        .trim();
+      out.push({ level: m[1].length, text: cleanText || m[2].trim(), lineIndex });
     }
   });
   return out;
 }
 
+const RESERVED_WIN_NAMES = /^(con|prn|aux|nul|com[1-9]|lpt[1-9])$/i;
+
 export function sanitizeFilename(name: string): string {
   const cleaned = name
-    .replace(/[\\/:*?"<>|]+/g, "-")
-    .replace(/\s+/g, " ")
-    .trim();
-  return cleaned || "Untitled";
+    .replace(/[\x00-\x1f]/g, "")
+    .replace(/[\\/:*?"<>|]/g, "-")
+    .trim()
+    .replace(/^\.+|\.+$/g, "")
+    .trim()
+    .slice(0, 80);
+  if (!cleaned || cleaned === "." || cleaned === ".." || RESERVED_WIN_NAMES.test(cleaned)) {
+    return "Untitled";
+  }
+  return cleaned;
 }
 
 export function formatRelativeTime(ts: number): string {

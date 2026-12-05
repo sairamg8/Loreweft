@@ -24,10 +24,28 @@ pub struct ParsedNote {
 fn unquote_yaml(val: &str) -> String {
     let trimmed = val.trim();
     if trimmed.len() >= 2 && trimmed.starts_with('"') && trimmed.ends_with('"') {
-        trimmed[1..trimmed.len() - 1]
-            .replace("\\n", "\n")
-            .replace("\\\"", "\"")
-            .replace("\\\\", "\\")
+        let inner = &trimmed[1..trimmed.len() - 1];
+        let mut out = String::with_capacity(inner.len());
+        let mut chars = inner.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => out.push('\\'),
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        out
     } else if trimmed.len() >= 2 && trimmed.starts_with('\'') && trimmed.ends_with('\'') {
         trimmed[1..trimmed.len() - 1].replace("''", "'")
     } else {
@@ -36,25 +54,87 @@ fn unquote_yaml(val: &str) -> String {
 }
 
 fn quote_yaml_if_needed(val: &str) -> String {
+    let starts_special = val.starts_with([' ', '-', '@', '&', '*', '!', '|', '>', '%', '?']);
     let needs_quote = val.is_empty()
+        || starts_special
         || val.contains(':')
         || val.contains('#')
         || val.contains('"')
         || val.contains('\'')
         || val.contains('\n')
+        || val.contains('\r')
+        || val.contains('\\')
+        || val.contains(',')
         || val.contains('[')
         || val.contains(']')
-        || val.starts_with(' ')
+        || val.contains('{')
+        || val.contains('}')
         || val.ends_with(' ');
     if needs_quote {
         let escaped = val
             .replace('\\', "\\\\")
             .replace('"', "\\\"")
+            .replace('\r', "\\r")
             .replace('\n', "\\n");
         format!("\"{}\"", escaped)
     } else {
         val.to_string()
     }
+}
+
+fn sanitize_yaml_key(raw: &str) -> String {
+    raw.chars()
+        .filter(|c| !matches!(c, ':' | '\n' | '\r'))
+        .collect::<String>()
+        .trim()
+        .trim_start_matches(['-', '#'])
+        .trim()
+        .to_string()
+}
+
+fn parse_inline_yaml_list(val: &str) -> Vec<String> {
+    let inner = val.trim().trim_start_matches('[').trim_end_matches(']').trim();
+    if inner.is_empty() {
+        return Vec::new();
+    }
+    let mut items = Vec::new();
+    let mut current = String::new();
+    let mut quote: Option<char> = None;
+    let mut escaped = false;
+    for ch in inner.chars() {
+        if escaped {
+            current.push(ch);
+            escaped = false;
+            continue;
+        }
+        if quote == Some('"') && ch == '\\' {
+            current.push(ch);
+            escaped = true;
+            continue;
+        }
+        if let Some(q) = quote {
+            current.push(ch);
+            if ch == q {
+                quote = None;
+            }
+        } else if ch == '"' || ch == '\'' {
+            quote = Some(ch);
+            current.push(ch);
+        } else if ch == ',' {
+            let item = unquote_yaml(&current).trim_start_matches('#').to_string();
+            if !item.is_empty() {
+                items.push(item);
+            }
+            current.clear();
+        } else {
+            current.push(ch);
+        }
+    }
+    let last = unquote_yaml(&current).trim_start_matches('#').to_string();
+    if !last.is_empty() {
+        items.push(last);
+    }
+    items
 }
 
 /// Parses a Markdown document with optional `---` YAML frontmatter.
@@ -93,7 +173,12 @@ pub fn parse_note(raw: &str, fallback_id: &str, fallback_title: &str) -> ParsedN
             }
         }
 
-        if closed {
+        let looks_like_yaml = fm_lines.iter().all(|raw_line| {
+            let t = raw_line.trim();
+            t.is_empty() || t.starts_with('#') || t.starts_with("- ") || t.contains(':')
+        });
+
+        if closed && looks_like_yaml {
             let mut active_list_key: Option<String> = None;
 
             for raw_line in fm_lines {
@@ -153,12 +238,7 @@ pub fn parse_note(raw: &str, fallback_id: &str, fallback_title: &str) -> ParsedN
                             if val.is_empty() {
                                 active_list_key = Some("tags".to_string());
                             } else {
-                                let inner = val.trim_start_matches('[').trim_end_matches(']');
-                                fm.tags = inner
-                                    .split(',')
-                                    .map(|t| unquote_yaml(t).trim_start_matches('#').to_string())
-                                    .filter(|t| !t.is_empty())
-                                    .collect();
+                                fm.tags = parse_inline_yaml_list(val);
                             }
                         }
                         _ => {
@@ -220,13 +300,16 @@ pub fn serialize_note(note: &ParsedNote) -> String {
         out.push_str(&format!("trashedAt: {}\n", trashed_at));
     }
     for (k, v) in &note.frontmatter.extra {
-        if matches!(
-            k.as_str(),
-            "id" | "title" | "status" | "tags" | "favorite" | "icon" | "createdAt" | "trashedAt"
-        ) {
+        let clean_k = sanitize_yaml_key(k);
+        if clean_k.is_empty()
+            || matches!(
+                clean_k.as_str(),
+                "id" | "title" | "status" | "tags" | "favorite" | "icon" | "createdAt" | "trashedAt"
+            )
+        {
             continue;
         }
-        out.push_str(&format!("{}: {}\n", k, quote_yaml_if_needed(v)));
+        out.push_str(&format!("{}: {}\n", clean_k, quote_yaml_if_needed(v)));
     }
     out.push_str("---\n\n");
     out.push_str(&note.body);
@@ -274,5 +357,37 @@ mod tests {
         let parsed = parse_note(raw, "id1", "Fallback");
         assert_eq!(parsed.frontmatter.id, "id1");
         assert_eq!(parsed.body, "Body only.");
+    }
+
+    #[test]
+    fn preserves_backslashes_commas_and_horizontal_rule_markdown() {
+        let mut extra = BTreeMap::new();
+        extra.insert("path".into(), r"C:\notes\new".into());
+        let note = ParsedNote {
+            frontmatter: NoteFrontmatter {
+                id: "id_bs".into(),
+                title: r"Regex: \n and \t".into(),
+                status: "backlog".into(),
+                tags: vec!["a, b".into(), "plain".into()],
+                favorite: false,
+                icon: None,
+                created_at: None,
+                trashed_at: None,
+                extra,
+            },
+            body: "Body".into(),
+        };
+        let raw = serialize_note(&note);
+        let reparsed = parse_note(&raw, "fallback", "Untitled");
+        assert_eq!(reparsed.frontmatter.title, r"Regex: \n and \t");
+        assert_eq!(reparsed.frontmatter.tags, vec!["a, b", "plain"]);
+        assert_eq!(
+            reparsed.frontmatter.extra.get("path").map(String::as_str),
+            Some(r"C:\notes\new")
+        );
+
+        let hr_md = "---\nThis is a plain section under a horizontal rule\n---\nMore text.";
+        let parsed_hr = parse_note(hr_md, "id_hr", "HR");
+        assert_eq!(parsed_hr.body, hr_md);
     }
 }

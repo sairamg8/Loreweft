@@ -28,6 +28,9 @@ export const WikilinkDecorator = Extension.create({
               regex.lastIndex = 0;
               let match: RegExpExecArray | null;
               while ((match = regex.exec(node.text)) !== null) {
+                if (match.index > 0 && node.text[match.index - 1] === "!") {
+                  continue;
+                }
                 const start = pos + match.index;
                 const end = start + match[0].length;
                 const target = match[1].trim();

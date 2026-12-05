@@ -19,6 +19,8 @@ export interface WorkspaceRecord {
   pinned: boolean;
   createdAt: number;
   lastOpenedAt: number;
+  lastSyncedAt?: number | null;
+  deletedNotes?: Record<string, number>;
 }
 
 export interface VaultAttachment {
@@ -135,6 +137,7 @@ export interface SavedCollection {
   filterStatus?: NoteStatus | "all";
   filterTag?: string;
   filterFolder?: string;
+  filterQuery?: string;
   onlyFavorites?: boolean;
   viewMode: "table" | "kanban";
 }
@@ -149,22 +152,30 @@ export interface WorkspaceSnapshotData {
   activeCanvasBoardId: string;
   savedCollections: SavedCollection[];
   attachments: VaultAttachment[];
+  lastSyncedAt?: number | null;
+  deletedNotes?: Record<string, number>;
   updatedAt: number;
 }
+
+export type UiScaleMode = "auto" | "compact" | "default" | "large";
 
 export interface TypographySettings {
   fontPreset: FontPreset;
   fontSize: number;
   lineHeight: number;
   measure: "62ch" | "70ch" | "100%";
+  uiScale?: UiScaleMode;
 }
 
 export interface SyncState {
   offline: boolean;
+  autoSyncEnabled: boolean;
   status: "local" | "synced" | "syncing" | "offline" | "error";
   pendingDeltas: number;
   lastSyncedAt: number | null;
   googleConnected: boolean;
   passphraseConfigured: boolean;
+  remoteEncrypted: boolean;
+  passphraseRequired: boolean;
   lastError?: string;
 }

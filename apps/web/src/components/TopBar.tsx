@@ -3,6 +3,7 @@ import {
   FileText,
   GitFork,
   LayoutGrid,
+  Menu,
   Network,
   Palette,
   PanelLeft,
@@ -13,7 +14,14 @@ import {
   Type,
 } from "lucide-react";
 import { FONT_PRESET_MAP, THEME_OPTIONS, useVaultStore } from "../store/useVaultStore";
-import type { FontPreset, WorkspaceMode } from "../types/vault";
+import type { FontPreset, UiScaleMode, WorkspaceMode } from "../types/vault";
+
+const UI_SCALE_OPTIONS: Array<{ id: UiScaleMode; label: string }> = [
+  { id: "auto", label: "Auto" },
+  { id: "compact", label: "Compact" },
+  { id: "default", label: "Default" },
+  { id: "large", label: "Large" },
+];
 
 interface TopBarProps {
   onOpenPalette: () => void;
@@ -46,9 +54,25 @@ export function TopBar({ onOpenPalette, onOpenSettings }: TopBarProps) {
   } = useVaultStore();
 
   const activeWs = workspaces.find((w) => w.id === activeWorkspaceId) ?? workspaces[0];
-  const activeNote = notes.find((n) => n.id === activeNoteId && !n.trashedAt) ?? notes.find((n) => !n.trashedAt) ?? notes[0];
+  const activeNote =
+    notes.find((n) => n.id === activeNoteId && !n.trashedAt) ??
+    notes.find((n) => !n.trashedAt) ??
+    null;
   const [openMenu, setOpenMenu] = useState<"theme" | "typo" | null>(null);
   const menuRef = useRef<HTMLDivElement>(null);
+
+  const mobilePrimaryTitle =
+    activeMode === "page"
+      ? activeNote
+        ? activeNote.title || "Untitled Note"
+        : "No Active Notes"
+      : MODES.find((m) => m.id === activeMode)?.label ?? "Loreweft";
+  const mobileSubTitle =
+    activeMode === "page"
+      ? activeNote
+        ? `${activeWs?.name ?? "Loreweft"} · ${activeNote.folder || "Inbox"}`
+        : `${activeWs?.name ?? "Loreweft"} Workspace`
+      : `${activeWs?.name ?? "Loreweft"} Workspace`;
 
   useEffect(() => {
     const onDocClick = (e: MouseEvent) => {
@@ -56,35 +80,97 @@ export function TopBar({ onOpenPalette, onOpenSettings }: TopBarProps) {
         setOpenMenu(null);
       }
     };
+    const onKeyDown = (e: KeyboardEvent) => {
+      if (e.key === "Escape" && openMenu !== null) {
+        setOpenMenu(null);
+      }
+    };
+    const onBack = (e: Event) => {
+      if (openMenu !== null) {
+        setOpenMenu(null);
+        e.preventDefault();
+      }
+    };
     document.addEventListener("mousedown", onDocClick);
-    return () => document.removeEventListener("mousedown", onDocClick);
-  }, []);
+    window.addEventListener("keydown", onKeyDown);
+    window.addEventListener("loreweft:back", onBack);
+    return () => {
+      document.removeEventListener("mousedown", onDocClick);
+      window.removeEventListener("keydown", onKeyDown);
+      window.removeEventListener("loreweft:back", onBack);
+    };
+  }, [openMenu]);
 
   return (
     <header className="topbar">
       {/* Left: Sidebar Toggle & Breadcrumb */}
       <div className="topbar-group">
-        <button className="icon-btn" onClick={toggleSidebar} title="Toggle Vault Sidebar">
-          <PanelLeft size={16} />
+        <button className="icon-btn" onClick={toggleSidebar} title="Toggle Vault Sidebar" aria-label="Toggle Vault Sidebar">
+          <PanelLeft size={16} className="only-desktop" />
+          <Menu size={20} className="only-mobile" />
         </button>
-        <span style={{ fontWeight: 650, letterSpacing: "-0.02em", display: "inline-flex", alignItems: "center", gap: 5 }}>
-          <span>{activeWs?.icon ?? "🧭"}</span>
-          <span>{activeWs?.name ?? "Loreweft"}</span>
-        </span>
-        <span style={{ color: "var(--text-muted)" }}>/</span>
-        <span style={{ color: "var(--text-secondary)" }}>{activeNote?.folder}</span>
-        <span style={{ color: "var(--text-muted)" }}>/</span>
+
+        {/* Desktop breadcrumb */}
         <span
+          className="only-desktop"
           style={{
-            fontWeight: 500,
+            fontWeight: 650,
+            letterSpacing: "-0.02em",
+            display: "inline-flex",
+            alignItems: "center",
+            gap: 5,
+            maxWidth: 150,
             overflow: "hidden",
             textOverflow: "ellipsis",
             whiteSpace: "nowrap",
-            maxWidth: 200,
           }}
         >
-          {activeNote?.title}
+          <span>{activeWs?.icon ?? "🧭"}</span>
+          <span style={{ overflow: "hidden", textOverflow: "ellipsis" }}>{activeWs?.name ?? "Loreweft"}</span>
         </span>
+        {activeMode === "page" && activeNote ? (
+          <>
+            <span className="topbar-breadcrumb-sep only-desktop" style={{ color: "var(--text-muted)" }}>/</span>
+            <span
+              className="topbar-folder-crumb only-desktop"
+              style={{
+                color: "var(--text-secondary)",
+                maxWidth: 130,
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+              }}
+            >
+              {activeNote.folder}
+            </span>
+            <span className="topbar-breadcrumb-sep only-desktop" style={{ color: "var(--text-muted)" }}>/</span>
+            <span
+              className="only-desktop"
+              style={{
+                fontWeight: 500,
+                overflow: "hidden",
+                textOverflow: "ellipsis",
+                whiteSpace: "nowrap",
+                maxWidth: 180,
+              }}
+            >
+              {activeNote.title || "Untitled Note"}
+            </span>
+          </>
+        ) : (
+          <>
+            <span className="topbar-breadcrumb-sep only-desktop" style={{ color: "var(--text-muted)" }}>/</span>
+            <span className="only-desktop" style={{ color: "var(--text-secondary)", fontWeight: 500 }}>
+              {activeMode === "page" ? "Empty Vault" : MODES.find((m) => m.id === activeMode)?.label}
+            </span>
+          </>
+        )}
+
+        {/* Mobile stacked title */}
+        <div className="topbar-title-stack only-mobile">
+          <span className="topbar-title-primary">{mobilePrimaryTitle}</span>
+          <span className="topbar-title-sub">{mobileSubTitle}</span>
+        </div>
       </div>
 
       {/* Center: Obsidian + AFFiNE Hybrid Mode Switcher */}
@@ -106,12 +192,14 @@ export function TopBar({ onOpenPalette, onOpenSettings }: TopBarProps) {
 
       {/* Right: Search, 4-Theme Picker, Typography Studio, Inspector */}
       <div className="topbar-group" ref={menuRef} style={{ position: "relative" }}>
-        <button className="icon-btn bordered" onClick={onOpenPalette} title="Quick Switcher (Ctrl/Cmd+K)">
-          <Search size={13} />
-          <span style={{ fontSize: 12 }}>Search</span>
+        <button className="icon-btn bordered" onClick={onOpenPalette} title="Quick Switcher (Ctrl/Cmd+K)" aria-label="Quick Switcher Search">
+          <Search size={14} className="only-desktop" />
+          <Search size={20} className="only-mobile" />
+          <span className="topbar-search-label" style={{ fontSize: "var(--text-meta)" }}>Search</span>
           <kbd
+            className="topbar-search-kbd"
             style={{
-              fontSize: 10,
+              fontSize: "var(--text-micro)",
               fontFamily: "var(--font-mono)",
               opacity: 0.7,
               marginLeft: 4,
@@ -123,32 +211,34 @@ export function TopBar({ onOpenPalette, onOpenSettings }: TopBarProps) {
 
         {/* 4-Theme Picker Button */}
         <button
-          className={`icon-btn bordered ${openMenu === "theme" ? "active" : ""}`}
+          className={`icon-btn bordered topbar-desktop-only ${openMenu === "theme" ? "active" : ""}`}
           onClick={() => setOpenMenu(openMenu === "theme" ? null : "theme")}
           title="Themes (Light, Warm Light, Dark, Comfort Dark)"
         >
           <Palette size={14} />
-          <span style={{ fontSize: 12 }}>
+          <span style={{ fontSize: "var(--text-meta)" }}>
             {THEME_OPTIONS.find((t) => t.id === theme)?.label}
           </span>
         </button>
 
         {/* Typography Studio Button */}
         <button
-          className={`icon-btn bordered ${openMenu === "typo" ? "active" : ""}`}
+          className={`icon-btn bordered topbar-desktop-only ${openMenu === "typo" ? "active" : ""}`}
           onClick={() => setOpenMenu(openMenu === "typo" ? null : "typo")}
           title="Typography & Reading Comfort"
         >
           <Type size={14} />
-          <span style={{ fontSize: 12, fontWeight: 600 }}>Aa</span>
+          <span style={{ fontSize: "var(--text-meta)", fontWeight: 600 }}>Aa</span>
         </button>
 
-        <button className="icon-btn" onClick={onOpenSettings} title="Global Settings (Ctrl/Cmd+,)">
-          <Settings size={15} />
+        <button className="icon-btn" onClick={onOpenSettings} title="Global Settings (Ctrl/Cmd+,)" aria-label="Global Settings">
+          <Settings size={15} className="only-desktop" />
+          <Settings size={20} className="only-mobile" />
         </button>
 
-        <button className="icon-btn" onClick={toggleInspector} title="Toggle Inspector">
-          <PanelRight size={16} />
+        <button className="icon-btn" onClick={toggleInspector} title="Toggle Inspector" aria-label="Toggle Page Inspector">
+          <PanelRight size={16} className="only-desktop" />
+          <PanelRight size={20} className="only-mobile" />
         </button>
 
         {/* THEME POPOVER (Light, Warm Light, Dark, Comfort Dark) */}
@@ -185,7 +275,7 @@ export function TopBar({ onOpenPalette, onOpenSettings }: TopBarProps) {
                   >
                     <div>
                       <div style={{ fontWeight: 600, color: "var(--text-primary)" }}>{opt.label}</div>
-                      <div style={{ fontSize: 11, color: "var(--text-secondary)" }}>{opt.desc}</div>
+                      <div style={{ fontSize: "var(--text-micro)", color: "var(--text-secondary)" }}>{opt.desc}</div>
                     </div>
                     <div style={{ display: "flex", alignItems: "center", gap: 4 }}>
                       <span
@@ -234,7 +324,7 @@ export function TopBar({ onOpenPalette, onOpenSettings }: TopBarProps) {
                   border: "none",
                   color: "var(--link)",
                   cursor: "pointer",
-                  fontSize: 11,
+                  fontSize: "var(--text-micro)",
                 }}
               >
                 Reset
@@ -263,7 +353,7 @@ export function TopBar({ onOpenPalette, onOpenSettings }: TopBarProps) {
                       }}
                     >
                       <div style={{ fontWeight: 600, fontFamily: preset.cssVar }}>{preset.label}</div>
-                      <div style={{ fontSize: 10, color: "var(--text-secondary)" }}>{preset.sub}</div>
+                      <div style={{ fontSize: "var(--text-micro)", color: "var(--text-secondary)" }}>{preset.sub}</div>
                     </button>
                   );
                 })}
@@ -272,8 +362,8 @@ export function TopBar({ onOpenPalette, onOpenSettings }: TopBarProps) {
 
             <div style={{ marginBottom: 12 }}>
               <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 4 }}>
-                <span style={{ color: "var(--text-secondary)" }}>Font Size</span>
-                <span style={{ fontFamily: "var(--font-mono)" }}>{typography.fontSize}px</span>
+                <span style={{ color: "var(--text-secondary)" }}>Prose Font Size</span>
+                <span className="lw-tabular" style={{ fontFamily: "var(--font-mono)" }}>{typography.fontSize}px</span>
               </div>
               <input
                 type="range"
@@ -289,7 +379,7 @@ export function TopBar({ onOpenPalette, onOpenSettings }: TopBarProps) {
             <div style={{ marginBottom: 12 }}>
               <div style={{ display: "flex", justifyContent: "space-between", marginBottom: 4 }}>
                 <span style={{ color: "var(--text-secondary)" }}>Line Spacing</span>
-                <span style={{ fontFamily: "var(--font-mono)" }}>{typography.lineHeight.toFixed(2)}</span>
+                <span className="lw-tabular" style={{ fontFamily: "var(--font-mono)" }}>{typography.lineHeight.toFixed(2)}</span>
               </div>
               <input
                 type="range"
@@ -300,6 +390,34 @@ export function TopBar({ onOpenPalette, onOpenSettings }: TopBarProps) {
                 onChange={(e) => setTypography({ lineHeight: Number(e.target.value) })}
                 style={{ width: "100%", accentColor: "var(--accent)" }}
               />
+            </div>
+
+            <div style={{ marginBottom: 12 }}>
+              <div style={{ color: "var(--text-secondary)", marginBottom: 6, fontWeight: 500 }}>
+                UI Chrome Scale
+              </div>
+              <div style={{ display: "grid", gridTemplateColumns: "repeat(4, 1fr)", gap: 6 }}>
+                {UI_SCALE_OPTIONS.map((opt) => {
+                  const active = (typography.uiScale ?? "auto") === opt.id;
+                  return (
+                    <button
+                      key={opt.id}
+                      onClick={() => setTypography({ uiScale: opt.id })}
+                      style={{
+                        padding: "6px 0",
+                        borderRadius: 7,
+                        border: `1px solid ${active ? "var(--accent)" : "var(--border-subtle)"}`,
+                        background: active ? "var(--accent-soft)" : "var(--bg-surface)",
+                        cursor: "pointer",
+                        fontSize: "var(--text-micro)",
+                        fontWeight: 500,
+                      }}
+                    >
+                      {opt.label}
+                    </button>
+                  );
+                })}
+              </div>
             </div>
 
             <div>
@@ -317,7 +435,7 @@ export function TopBar({ onOpenPalette, onOpenSettings }: TopBarProps) {
                       border: `1px solid ${typography.measure === w ? "var(--accent)" : "var(--border-subtle)"}`,
                       background: typography.measure === w ? "var(--accent-soft)" : "var(--bg-surface)",
                       cursor: "pointer",
-                      fontSize: 11,
+                      fontSize: "var(--text-micro)",
                       fontWeight: 500,
                     }}
                   >

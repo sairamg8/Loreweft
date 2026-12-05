@@ -1,4 +1,5 @@
-import { useState } from "react";
+import { useEffect, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   Circle,
   Diamond,
@@ -13,6 +14,7 @@ import {
   Maximize2,
   Minus,
   MousePointer2,
+  Pencil,
   PenTool,
   Play,
   Plus,
@@ -98,7 +100,9 @@ interface CanvasToolDockProps {
   activeBoardId: string;
   onSwitchBoard: (id: string) => void;
   onCreateBoard: () => void;
+  onRenameBoard: (id: string, name: string) => void;
   onDeleteBoard: (id: string) => void;
+  onImportMedia: () => void;
 }
 
 export function CanvasToolDock({
@@ -137,11 +141,38 @@ export function CanvasToolDock({
   activeBoardId,
   onSwitchBoard,
   onCreateBoard,
+  onRenameBoard,
   onDeleteBoard,
+  onImportMedia,
 }: CanvasToolDockProps) {
   const [openMenu, setOpenMenu] = useState<
     null | "shape" | "connector" | "pen" | "note" | "frame" | "export"
   >(null);
+  const [editingBoard, setEditingBoard] = useState<{ id: string; name: string } | null>(null);
+  const [confirmDeleteBoard, setConfirmDeleteBoard] = useState<CanvasBoard | null>(null);
+
+  useEffect(() => {
+    if (!editingBoard && !confirmDeleteBoard) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setEditingBoard(null);
+        setConfirmDeleteBoard(null);
+      }
+    };
+    const onBack = (e: Event) => {
+      e.preventDefault();
+      setEditingBoard(null);
+      setConfirmDeleteBoard(null);
+    };
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("loreweft:back", onBack);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("loreweft:back", onBack);
+    };
+  }, [editingBoard, confirmDeleteBoard]);
+
+  const activeBoard = boards.find((b) => b.id === activeBoardId) ?? boards[0];
 
   const toggleMenu = (m: "shape" | "connector" | "pen" | "note" | "frame" | "export") =>
     setOpenMenu((prev) => (prev === m ? null : m));
@@ -159,7 +190,7 @@ export function CanvasToolDock({
               background: "transparent",
               border: "none",
               fontWeight: 600,
-              fontSize: 12.5,
+              fontSize: "var(--text-secondary)",
               outline: "none",
               cursor: "pointer",
               maxWidth: 130,
@@ -171,13 +202,22 @@ export function CanvasToolDock({
               </option>
             ))}
           </select>
+          {activeBoard && (
+            <button
+              className="icon-btn"
+              onClick={() => setEditingBoard({ id: activeBoard.id, name: activeBoard.name })}
+              title="Rename Current Board"
+            >
+              <Pencil size={12} />
+            </button>
+          )}
           <button className="icon-btn" onClick={onCreateBoard} title="New Canvas Board">
             <Plus size={13} />
           </button>
-          {boards.length > 1 && (
+          {boards.length > 1 && activeBoard && (
             <button
               className="icon-btn"
-              onClick={() => onDeleteBoard(activeBoardId)}
+              onClick={() => setConfirmDeleteBoard(activeBoard)}
               title="Delete Current Board"
             >
               <Trash2 size={12} />
@@ -201,7 +241,7 @@ export function CanvasToolDock({
             className="icon-btn"
             onClick={onZoomReset}
             title="Reset to 100% (Alt+0)"
-            style={{ fontFamily: "var(--font-mono)", fontSize: 11.5, minWidth: 42 }}
+            style={{ fontFamily: "var(--font-mono)", fontSize: "var(--text-meta)", minWidth: 42 }}
           >
             {Math.round(zoom * 100)}%
           </button>
@@ -219,9 +259,11 @@ export function CanvasToolDock({
                 className="icon-btn bordered"
                 onClick={onStartPresentation}
                 title={`Present ${frameCount} Frame(s)`}
+                aria-label="Present"
                 style={{ color: "var(--accent)", borderColor: "var(--accent)" }}
               >
-                <Play size={12} /> Present
+                <Play size={13} />
+                <span className="canvas-btn-label">Present</span>
               </button>
             </>
           )}
@@ -231,8 +273,10 @@ export function CanvasToolDock({
               className="icon-btn bordered"
               onClick={() => toggleMenu("export")}
               title="Export Canvas (.canvas, PNG, SVG)"
+              aria-label="Export"
             >
-              <Download size={13} /> Export
+              <Download size={14} />
+              <span className="canvas-btn-label">Export</span>
             </button>
             {openMenu === "export" && (
               <div
@@ -275,10 +319,10 @@ export function CanvasToolDock({
       {/* Active Bottom Dock Submenu (rendered outside scrollable dock so it is never clipped) */}
       {openMenu && openMenu !== "export" && (
         <div
-          className="affine-floating-menu"
+          className="affine-floating-menu canvas-dock-submenu"
           style={{
             position: "absolute",
-            bottom: 66,
+            bottom: 76,
             left: "50%",
             transform: "translateX(-50%)",
             zIndex: 35,
@@ -321,7 +365,7 @@ export function CanvasToolDock({
                   <button
                     key={s}
                     className={`icon-btn bordered ${renderStyle === s ? "active" : ""}`}
-                    style={{ flex: 1, height: 28, fontSize: 11.5 }}
+                    style={{ flex: 1, height: 28, fontSize: "var(--text-meta)" }}
                     onClick={() => setRenderStyle(s)}
                   >
                     {s === "general" ? "General" : "Scribbled"}
@@ -337,7 +381,7 @@ export function CanvasToolDock({
                 <button
                   key={r}
                   className={`icon-btn bordered ${connectorRouting === r ? "active" : ""}`}
-                  style={{ flex: 1, height: 28, fontSize: 11.5, textTransform: "capitalize" }}
+                  style={{ flex: 1, height: 28, fontSize: "var(--text-meta)", textTransform: "capitalize" }}
                   onClick={() => {
                     setConnectorRouting(r);
                     setTool("connector");
@@ -369,7 +413,7 @@ export function CanvasToolDock({
                   />
                 ))}
               </div>
-              <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: 11.5, color: "var(--text-secondary)" }}>
+              <label style={{ display: "flex", alignItems: "center", gap: 8, fontSize: "var(--text-meta)", color: "var(--text-secondary)" }}>
                 <span>Width</span>
                 <input
                   type="range"
@@ -397,7 +441,7 @@ export function CanvasToolDock({
                 <span>New Sticky Card</span>
               </button>
               <div style={{ height: 1, background: "var(--border-subtle)", margin: "4px 0" }} />
-              <div style={{ fontSize: 10.5, fontWeight: 600, color: "var(--text-muted)", padding: "2px 8px" }}>
+              <div style={{ fontSize: "var(--text-micro)", fontWeight: 600, color: "var(--text-muted)", padding: "2px 8px" }}>
                 LIVE VAULT NOTES
               </div>
               {notes.filter((n) => !n.trashedAt).map((n) => (
@@ -419,7 +463,7 @@ export function CanvasToolDock({
 
           {openMenu === "frame" && (
             <div style={{ width: 195, display: "grid", gap: 2 }}>
-              <div style={{ fontSize: 10.5, fontWeight: 600, color: "var(--text-muted)", padding: "2px 8px" }}>
+              <div style={{ fontSize: "var(--text-micro)", fontWeight: 600, color: "var(--text-muted)", padding: "2px 8px" }}>
                 SLIDE FRAME PRESETS
               </div>
               {FRAME_PRESETS.map((fp) => (
@@ -433,7 +477,7 @@ export function CanvasToolDock({
                   }}
                 >
                   <span>{fp.label}</span>
-                  <span style={{ marginLeft: "auto", fontSize: 10.5, color: "var(--text-muted)" }}>
+                  <span style={{ marginLeft: "auto", fontSize: "var(--text-micro)", color: "var(--text-muted)" }}>
                     {fp.w}×{fp.h}
                   </span>
                 </button>
@@ -486,7 +530,7 @@ export function CanvasToolDock({
           <Hand size={15} />
         </button>
 
-        <span style={{ width: 1, height: 18, background: "var(--border-subtle)", margin: "0 3px", flexShrink: 0 }} />
+        <span className="canvas-dock-sep" style={{ width: 1, height: 18, background: "var(--border-subtle)", margin: "0 3px", flexShrink: 0 }} />
 
         {/* Shapes */}
         <button
@@ -546,7 +590,7 @@ export function CanvasToolDock({
           <Eraser size={15} />
         </button>
 
-        <span style={{ width: 1, height: 18, background: "var(--border-subtle)", margin: "0 3px", flexShrink: 0 }} />
+        <span className="canvas-dock-sep" style={{ width: 1, height: 18, background: "var(--border-subtle)", margin: "0 3px", flexShrink: 0 }} />
 
         {/* Text */}
         <button
@@ -567,6 +611,18 @@ export function CanvasToolDock({
           title="Insert Live Note Card or Sticky (N)"
         >
           <FilePlus2 size={15} />
+        </button>
+
+        {/* Insert Image / Attachment */}
+        <button
+          className="icon-btn"
+          onClick={() => {
+            onImportMedia();
+            setOpenMenu(null);
+          }}
+          title="Upload Image or Attachment to Canvas"
+        >
+          <ImageIcon size={15} />
         </button>
 
         {/* Frame / Slide */}
@@ -593,6 +649,77 @@ export function CanvasToolDock({
           <GitBranch size={15} />
         </button>
       </div>
+
+      {editingBoard &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div className="lw-modal-backdrop" onClick={() => setEditingBoard(null)}>
+            <form
+              className="lw-modal-card"
+              style={{ maxWidth: 380 }}
+              onClick={(e) => e.stopPropagation()}
+              onSubmit={(e) => {
+                e.preventDefault();
+                if (editingBoard.name.trim()) {
+                  onRenameBoard(editingBoard.id, editingBoard.name.trim());
+                }
+                setEditingBoard(null);
+              }}
+            >
+              <div className="lw-modal-title">Rename Canvas Board</div>
+              <input
+                autoFocus
+                className="lw-modal-input"
+                value={editingBoard.name}
+                onChange={(e) => setEditingBoard({ ...editingBoard, name: e.target.value })}
+                placeholder="Board name..."
+              />
+              <div className="lw-modal-actions">
+                <button type="button" className="icon-btn bordered" onClick={() => setEditingBoard(null)}>
+                  Cancel
+                </button>
+                <button
+                  type="submit"
+                  className="icon-btn bordered"
+                  style={{ background: "var(--accent)", color: "var(--accent-fg)", borderColor: "var(--accent)" }}
+                >
+                  Save Name
+                </button>
+              </div>
+            </form>
+          </div>,
+          document.body
+        )}
+
+      {confirmDeleteBoard &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div className="lw-modal-backdrop" onClick={() => setConfirmDeleteBoard(null)}>
+            <div className="lw-modal-card" style={{ maxWidth: 400 }} onClick={(e) => e.stopPropagation()}>
+              <div className="lw-modal-title">Delete Canvas Board?</div>
+              <p className="lw-modal-copy">
+                Delete board <strong>{confirmDeleteBoard.name}</strong> ({confirmDeleteBoard.nodes.length} items)? This cannot be undone.
+              </p>
+              <div className="lw-modal-actions">
+                <button type="button" className="icon-btn bordered" onClick={() => setConfirmDeleteBoard(null)}>
+                  Cancel
+                </button>
+                <button
+                  type="button"
+                  className="icon-btn bordered"
+                  style={{ color: "var(--status-warn)", borderColor: "var(--status-warn)" }}
+                  onClick={() => {
+                    onDeleteBoard(confirmDeleteBoard.id);
+                    setConfirmDeleteBoard(null);
+                  }}
+                >
+                  Delete Board
+                </button>
+              </div>
+            </div>
+          </div>,
+          document.body
+        )}
     </>
   );
 }

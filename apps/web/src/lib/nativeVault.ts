@@ -5,6 +5,7 @@ import type {
   CanvasBoard,
   CanvasEdge,
   CanvasNode,
+  NoteCheckpoint,
   NoteStatus,
   SavedCollection,
   VaultAttachment,
@@ -36,6 +37,7 @@ export interface VaultSnapshotDto {
   boardsJson: string | null;
   canvasJson: string | null;
   collectionsJson: string | null;
+  checkpointsJson: string | null;
   attachments: VaultAttachment[];
 }
 
@@ -229,6 +231,16 @@ export async function saveDiskCanvas(
   });
 }
 
+export async function saveDiskCheckpoints(
+  vaultPath: string,
+  checkpoints: NoteCheckpoint[]
+): Promise<void> {
+  await invoke("vault_save_checkpoints", {
+    vaultPath,
+    checkpointsJson: JSON.stringify(checkpoints, null, 2),
+  });
+}
+
 export async function saveDiskAttachmentBytes(
   vaultPath: string,
   attachmentsDir: string,
@@ -239,6 +251,18 @@ export async function saveDiskAttachmentBytes(
     vaultPath,
     attachmentsDir,
     fileName,
+    bytesB64: bytesToBase64(bytes),
+  });
+}
+
+export async function saveDiskAttachmentAtRelPath(
+  vaultPath: string,
+  relPath: string,
+  bytes: Uint8Array
+): Promise<VaultAttachment> {
+  return invoke<VaultAttachment>("vault_save_attachment_at_rel_path", {
+    vaultPath,
+    relPath,
     bytesB64: bytesToBase64(bytes),
   });
 }
@@ -278,7 +302,13 @@ export async function openDiskAttachmentExternal(
   vaultPath: string,
   relPath: string
 ): Promise<void> {
-  await invoke("vault_open_attachment_external", { vaultPath, relPath });
+  const absPath = await invoke<string>("vault_open_attachment_external", { vaultPath, relPath });
+  if (isAndroidTauriRuntime()) {
+    const ok = getAndroidBridge()?.openLocalFile?.(absPath);
+    if (!ok) {
+      throw new Error("No Android app available to open this file.");
+    }
+  }
 }
 
 export interface GoogleOAuthStatusDto {
@@ -304,8 +334,8 @@ export async function signInDesktopGoogleDrive(): Promise<string> {
   return invoke<string>("oauth_google_sign_in");
 }
 
-export async function getDesktopGoogleAccessToken(): Promise<string> {
-  return invoke<string>("oauth_google_access_token");
+export async function getDesktopGoogleAccessToken(forceRefresh = false): Promise<string> {
+  return invoke<string>("oauth_google_access_token", { forceRefresh });
 }
 
 export async function disconnectDesktopGoogleDrive(): Promise<void> {
@@ -337,13 +367,41 @@ export async function pollDeviceGoogleSignIn(deviceCode: string): Promise<Device
 interface AndroidNativeBridge {
   setSystemBarTheme?: (isLight: boolean, bgHex: string) => void;
   openExternalUrl?: (url: string) => void;
+  openLocalFile?: (absPath: string) => boolean;
   copyText?: (text: string) => void;
+  getClampedFontScale?: () => number;
+  hapticTick?: (kind: "tick" | "confirm" | "context") => void;
+  moveToBack?: () => void;
 }
 
 function getAndroidBridge(): AndroidNativeBridge | null {
   if (typeof window === "undefined") return null;
   const w = window as unknown as { LoreweftAndroid?: AndroidNativeBridge };
   return w.LoreweftAndroid ?? null;
+}
+
+export function getAndroidClampedFontScale(): number {
+  const bridge = getAndroidBridge();
+  const raw = bridge?.getClampedFontScale?.();
+  if (typeof raw === "number" && Number.isFinite(raw)) {
+    return Math.min(1.35, Math.max(0.85, raw));
+  }
+  return 1;
+}
+
+export function triggerAndroidHaptic(kind: "tick" | "confirm" | "context" = "tick"): void {
+  const bridge = getAndroidBridge();
+  if (bridge?.hapticTick) {
+    bridge.hapticTick(kind);
+    return;
+  }
+  if (typeof navigator !== "undefined" && typeof navigator.vibrate === "function") {
+    navigator.vibrate(kind === "confirm" ? 14 : 8);
+  }
+}
+
+export function moveAndroidTaskToBack(): void {
+  getAndroidBridge()?.moveToBack?.();
 }
 
 export function syncAndroidSystemBarTheme(theme: "light" | "warm-light" | "dark" | "comfort-dark"): void {

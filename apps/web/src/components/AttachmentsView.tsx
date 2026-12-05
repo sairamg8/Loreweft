@@ -1,4 +1,5 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { createPortal } from "react-dom";
 import {
   Copy,
   ExternalLink,
@@ -21,9 +22,10 @@ import {
   resolveAssetUrlSync,
 } from "../lib/assetResolver";
 import { formatRelativeTime } from "../lib/markdown";
-import { isDesktopRuntime } from "../lib/nativeVault";
+import { copyTextWithNativeFallback, isAndroidTauriRuntime, isDesktopRuntime } from "../lib/nativeVault";
 import { selectLiveNotes, useVaultStore } from "../store/useVaultStore";
 import type { VaultAttachment } from "../types/vault";
+import { findFreeCanvasSpot } from "./canvas/canvasGeometry";
 
 type FilterKind = "all" | "image" | "pdf" | "media" | "file" | "orphans";
 
@@ -40,9 +42,19 @@ function AttachmentThumbnail({
   const [url, setUrl] = useState<string | null>(() =>
     kind === "image" ? resolveAssetUrlSync(att.relPath, workspaceId, isLocalDisk) : null
   );
+  const [imgError, setImgError] = useState(false);
 
   useEffect(() => {
-    if (kind !== "image") return;
+    setImgError(false);
+    if (kind !== "image") {
+      setUrl(null);
+      return;
+    }
+    const sync = resolveAssetUrlSync(att.relPath, workspaceId, isLocalDisk);
+    if (sync) {
+      setUrl(sync);
+      return;
+    }
     let alive = true;
     void resolveAssetUrl(att.relPath, workspaceId, isLocalDisk).then((u) => {
       if (alive) setUrl(u);
@@ -52,11 +64,12 @@ function AttachmentThumbnail({
     };
   }, [att.relPath, kind, workspaceId, isLocalDisk]);
 
-  if (kind === "image" && url) {
+  if (kind === "image" && url && !imgError) {
     return (
       <img
         src={url}
         alt={att.fileName}
+        onError={() => setImgError(true)}
         style={{ width: "100%", height: 132, objectFit: "cover", display: "block" }}
       />
     );
@@ -88,7 +101,7 @@ function AttachmentThumbnail({
       }}
     >
       <Icon size={28} />
-      <span style={{ fontSize: 10.5, fontFamily: "var(--font-mono)", color: "var(--text-muted)", textTransform: "uppercase" }}>
+      <span style={{ fontSize: "var(--text-micro)", fontFamily: "var(--font-mono)", color: "var(--text-muted)", textTransform: "uppercase" }}>
         {att.fileName.split(".").pop() || kind}
       </span>
     </div>
@@ -102,6 +115,7 @@ export function AttachmentsView() {
     notes,
     activeNoteId,
     canvasBoards,
+    activeCanvasBoardId,
     attachments,
     uploadAttachmentFile,
     importDesktopAttachments,
@@ -118,6 +132,8 @@ export function AttachmentsView() {
   const [draggingOver, setDraggingOver] = useState(false);
   const [uploading, setUploading] = useState(false);
   const [toast, setToast] = useState<string | null>(null);
+  const [confirmDelete, setConfirmDelete] = useState<VaultAttachment | null>(null);
+  const [confirmCleanOrphans, setConfirmCleanOrphans] = useState(false);
   const fileInputRef = useRef<HTMLInputElement>(null);
 
   const activeWs = workspaces.find((w) => w.id === activeWorkspaceId);
@@ -129,24 +145,64 @@ export function AttachmentsView() {
     setTimeout(() => setToast((prev) => (prev === msg ? null : prev)), 3000);
   };
 
-  // Compute usage backlinks across all live notes + all canvas boards
+  useEffect(() => {
+    if (!confirmDelete && !confirmCleanOrphans) return;
+    const onKey = (e: KeyboardEvent) => {
+      if (e.key === "Escape") {
+        setConfirmDelete(null);
+        setConfirmCleanOrphans(false);
+      }
+    };
+    const onBack = (e: Event) => {
+      e.preventDefault();
+      setConfirmDelete(null);
+      setConfirmCleanOrphans(false);
+    };
+    window.addEventListener("keydown", onKey);
+    window.addEventListener("loreweft:back", onBack);
+    return () => {
+      window.removeEventListener("keydown", onKey);
+      window.removeEventListener("loreweft:back", onBack);
+    };
+  }, [confirmDelete, confirmCleanOrphans]);
+
+  // Compute usage backlinks across all notes (including Trash so trashed-note media isn't treated as orphan) + all canvas boards
   const usageMap = useMemo(() => {
-    const map = new Map<string, { noteRefs: Array<{ id: string; title: string }>; canvasCount: number }>();
+    const map = new Map<string, { noteRefs: Array<{ id: string; title: string; trashed: boolean }>; canvasCount: number }>();
+    const normalizeRel = (p: string) => p.replace(/^(?:\.\/|\/)+/, "");
+    const escapeReg = (s: string) => s.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+
     for (const att of attachments) {
-      const noteRefs = liveNotes
-        .filter((n) => n.body.includes(att.relPath) || n.body.includes(att.fileName))
-        .map((n) => ({ id: n.id, title: n.title }));
+      const normRel = normalizeRel(att.relPath);
+      const encodedRel = normRel.split("/").map((seg) => encodeURIComponent(seg)).join("/");
+      const encodedFile = encodeURIComponent(att.fileName);
+      const exactFileRe = new RegExp(`(^|[^A-Za-z0-9_.-])${escapeReg(att.fileName)}($|[^A-Za-z0-9_.-])`);
+
+      const matchesBody = (body: string): boolean => {
+        if (!body) return false;
+        if (body.includes(normRel) || body.includes(encodedRel) || body.includes(encodedFile)) {
+          return true;
+        }
+        return exactFileRe.test(body);
+      };
+
+      const noteRefs = notes
+        .filter((n) => matchesBody(n.body))
+        .map((n) => ({ id: n.id, title: n.title || "Untitled", trashed: Boolean(n.trashedAt) }));
 
       let canvasCount = 0;
       for (const board of canvasBoards) {
         for (const node of board.nodes) {
-          if (node.attachmentPath === att.relPath) canvasCount++;
+          const nodeRel = node.attachmentPath ? normalizeRel(node.attachmentPath) : "";
+          if (nodeRel === normRel || (node.text && matchesBody(node.text))) {
+            canvasCount++;
+          }
         }
       }
       map.set(att.relPath, { noteRefs, canvasCount });
     }
     return map;
-  }, [attachments, liveNotes, canvasBoards]);
+  }, [attachments, notes, canvasBoards]);
 
   const orphanList = useMemo(
     () =>
@@ -185,26 +241,41 @@ export function AttachmentsView() {
     const list = Array.from(files);
     if (list.length === 0) return;
     setUploading(true);
+    let succeeded = 0;
+    let failed = 0;
+    let firstErr = "";
     try {
       for (const f of list) {
-        await uploadAttachmentFile(f);
+        try {
+          await uploadAttachmentFile(f);
+          succeeded++;
+        } catch (err) {
+          failed++;
+          if (!firstErr && err instanceof Error) firstErr = err.message;
+        }
       }
-      showToast(`Uploaded ${list.length} file${list.length > 1 ? "s" : ""} to ${activeWs?.attachmentsDir ?? "Assets"}/`);
-    } catch (err) {
-      showToast(err instanceof Error ? err.message : "Upload failed");
+      if (failed === 0) {
+        showToast(`Uploaded ${succeeded} file${succeeded > 1 ? "s" : ""} to ${activeWs?.attachmentsDir ?? "Assets"}/`);
+      } else if (succeeded > 0) {
+        showToast(`Uploaded ${succeeded} file(s); ${failed} failed${firstErr ? ` (${firstErr})` : ""}`);
+      } else {
+        showToast(firstErr || "Upload failed");
+      }
     } finally {
       setUploading(false);
     }
   };
 
   const handlePickerClick = async () => {
-    if (isDesktopRuntime() && isLocalDisk) {
+    if (isDesktopRuntime() && !isAndroidTauriRuntime() && isLocalDisk) {
       setUploading(true);
       try {
         const imported = await importDesktopAttachments("all");
         if (imported.length > 0) {
           showToast(`Imported ${imported.length} file${imported.length > 1 ? "s" : ""} into workspace`);
         }
+      } catch (err) {
+        showToast(err instanceof Error ? err.message : "Failed to import files");
       } finally {
         setUploading(false);
       }
@@ -215,7 +286,10 @@ export function AttachmentsView() {
 
   const insertIntoActiveNote = (att: VaultAttachment) => {
     const target = liveNotes.find((n) => n.id === activeNoteId) ?? liveNotes[0];
-    if (!target) return;
+    if (!target) {
+      showToast("Create a note first before inserting an attachment.");
+      return;
+    }
     const kind = getAttachmentKind(att.mimeType, att.relPath);
     const md = kind === "image" ? `![${att.fileName}](${att.relPath})` : `[${att.fileName}](${att.relPath})`;
     const nextBody = target.body.trimEnd() ? `${target.body.trimEnd()}\n\n${md}` : md;
@@ -226,6 +300,13 @@ export function AttachmentsView() {
 
   const addToActiveCanvas = (att: VaultAttachment) => {
     const kind = getAttachmentKind(att.mimeType, att.relPath);
+    const w = kind === "image" ? 340 : 280;
+    const h = kind === "image" ? 240 : 120;
+    const boardNodes =
+      canvasBoards.find((b) => b.id === activeCanvasBoardId)?.nodes ??
+      canvasBoards[0]?.nodes ??
+      [];
+    const spot = findFreeCanvasSpot(boardNodes, w, h, { x: 260, y: 200 });
     addCanvasNode({
       type: kind === "image" ? "image" : "file",
       title: att.fileName,
@@ -233,39 +314,50 @@ export function AttachmentsView() {
       attachmentPath: att.relPath,
       mimeType: att.mimeType,
       sizeBytes: att.sizeBytes,
-      x: 160 + Math.round(Math.random() * 140),
-      y: 120 + Math.round(Math.random() * 120),
-      w: kind === "image" ? 340 : 280,
-      h: kind === "image" ? 240 : 120,
+      x: spot.x,
+      y: spot.y,
+      w,
+      h,
     });
     setMode("canvas");
   };
 
-  const cleanOrphans = async () => {
-    if (orphanList.length === 0) return;
-    if (
-      !confirm(
-        `Delete ${orphanList.length} unreferenced attachment(s) from "${activeWs?.name}"? This cannot be undone.`
-      )
-    ) {
-      return;
+  const executeCleanOrphans = async () => {
+    const snapshot = [...orphanList];
+    setConfirmCleanOrphans(false);
+    if (snapshot.length === 0) return;
+    let removed = 0;
+    let failed = 0;
+    for (const o of snapshot) {
+      try {
+        await deleteAttachment(o.relPath);
+        removed++;
+      } catch {
+        failed++;
+      }
     }
-    for (const o of orphanList) {
-      await deleteAttachment(o.relPath);
+    showToast(
+      failed === 0
+        ? `Cleaned up ${removed} orphaned attachment(s).`
+        : `Cleaned ${removed} orphan(s); ${failed} failed.`
+    );
+  };
+
+  const executeDeleteSingle = async () => {
+    const target = confirmDelete;
+    setConfirmDelete(null);
+    if (!target) return;
+    try {
+      await deleteAttachment(target.relPath);
+      showToast(`Deleted "${target.fileName}".`);
+    } catch (err) {
+      showToast(err instanceof Error ? err.message : `Failed to delete "${target.fileName}"`);
     }
-    showToast(`Cleaned up ${orphanList.length} orphaned attachment(s).`);
   };
 
   return (
     <div
-      style={{
-        flex: 1,
-        overflowY: "auto",
-        padding: "22px 28px",
-        display: "flex",
-        flexDirection: "column",
-        gap: 18,
-      }}
+      className="attachments-shell"
       onDragOver={(e) => {
         e.preventDefault();
         setDraggingOver(true);
@@ -284,10 +376,10 @@ export function AttachmentsView() {
       {/* Header */}
       <div style={{ display: "flex", flexWrap: "wrap", justifyContent: "space-between", alignItems: "center", gap: 12 }}>
         <div>
-          <h2 style={{ margin: 0, fontSize: 20, fontWeight: 700, letterSpacing: "-0.02em" }}>
+          <h2 style={{ margin: 0, fontSize: "var(--text-headline)", fontWeight: 700, letterSpacing: "-0.02em" }}>
             Files &amp; Attachments
           </h2>
-          <div style={{ fontSize: 12.5, color: "var(--text-muted)", marginTop: 3 }}>
+          <div style={{ fontSize: "var(--text-secondary)", color: "var(--text-muted)", marginTop: 3 }}>
             {activeWs?.name} · {attachments.length} file{attachments.length === 1 ? "" : "s"} ·{" "}
             {formatFileSize(totalBytes)} total · Folder:{" "}
             <code style={{ fontFamily: "var(--font-mono)" }}>{activeWs?.attachmentsDir ?? "Assets"}/</code>
@@ -298,8 +390,8 @@ export function AttachmentsView() {
           {orphanList.length > 0 && (
             <button
               className="icon-btn bordered"
-              onClick={() => void cleanOrphans()}
-              style={{ fontSize: 12, color: "var(--status-warn)" }}
+              onClick={() => setConfirmCleanOrphans(true)}
+              style={{ fontSize: "var(--text-meta)", color: "var(--status-warn)" }}
               title="Remove files not referenced in any note or canvas"
             >
               <Sparkles size={13} /> Clean {orphanList.length} Orphan{orphanList.length > 1 ? "s" : ""}
@@ -309,7 +401,7 @@ export function AttachmentsView() {
             className="icon-btn bordered active"
             onClick={() => void handlePickerClick()}
             disabled={uploading}
-            style={{ fontSize: 12.5, fontWeight: 600, padding: "0 14px", height: 34 }}
+            style={{ fontSize: "var(--text-secondary)", fontWeight: 600, padding: "0 14px", height: 34 }}
           >
             <Upload size={14} /> {uploading ? "Uploading..." : "Upload Files"}
           </button>
@@ -341,21 +433,21 @@ export function AttachmentsView() {
           justifyContent: "space-between",
           gap: 12,
           cursor: "pointer",
-          transition: "all 0.15s ease",
+          transition: "border-color var(--ease-fast-effects), background-color var(--ease-fast-effects)",
         }}
       >
         <div style={{ display: "flex", alignItems: "center", gap: 12 }}>
           <Upload size={18} style={{ color: "var(--accent)" }} />
           <div>
-            <div style={{ fontSize: 13, fontWeight: 550 }}>
+            <div style={{ fontSize: "var(--text-secondary)", fontWeight: 550 }}>
               {draggingOver ? "Release to upload into workspace" : "Drop images, PDFs, audio, videos, or documents here"}
             </div>
-            <div style={{ fontSize: 11.5, color: "var(--text-muted)" }}>
+            <div style={{ fontSize: "var(--text-meta)", color: "var(--text-muted)" }}>
               SHA-256 deduplicated · Stored locally in your workspace · Portable Markdown links
             </div>
           </div>
         </div>
-        <span style={{ fontSize: 11.5, color: "var(--accent)", fontWeight: 500 }}>Browse…</span>
+        <span style={{ fontSize: "var(--text-meta)", color: "var(--accent)", fontWeight: 500 }}>Browse…</span>
       </div>
 
       {/* Filter & Search Bar */}
@@ -375,7 +467,7 @@ export function AttachmentsView() {
               key={id}
               onClick={() => setFilter(id)}
               className={`icon-btn bordered ${filter === id ? "active" : ""}`}
-              style={{ fontSize: 12, height: 30, padding: "0 10px" }}
+              style={{ fontSize: "var(--text-meta)", height: 30, padding: "0 10px" }}
             >
               {label}
             </button>
@@ -399,7 +491,7 @@ export function AttachmentsView() {
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             placeholder="Filter attachments..."
-            style={{ border: "none", background: "transparent", outline: "none", fontSize: 12.5, flex: 1 }}
+            style={{ border: "none", background: "transparent", outline: "none", fontSize: "var(--text-secondary)", flex: 1 }}
           />
         </div>
       </div>
@@ -412,7 +504,7 @@ export function AttachmentsView() {
             background: "var(--accent-soft)",
             border: "1px solid var(--accent)",
             color: "var(--text-primary)",
-            fontSize: 12.5,
+            fontSize: "var(--text-secondary)",
           }}
         >
           {toast}
@@ -426,7 +518,7 @@ export function AttachmentsView() {
             padding: 40,
             textAlign: "center",
             color: "var(--text-muted)",
-            fontSize: 13.5,
+            fontSize: "var(--text-secondary)",
             borderRadius: 12,
             border: "1px solid var(--border-subtle)",
             background: "var(--bg-surface)",
@@ -473,7 +565,7 @@ export function AttachmentsView() {
                   <div
                     title={att.fileName}
                     style={{
-                      fontSize: 13,
+                      fontSize: "var(--text-secondary)",
                       fontWeight: 600,
                       overflow: "hidden",
                       textOverflow: "ellipsis",
@@ -482,13 +574,13 @@ export function AttachmentsView() {
                   >
                     {att.fileName}
                   </div>
-                  <div style={{ fontSize: 11, color: "var(--text-muted)", display: "flex", justifyContent: "space-between" }}>
+                  <div style={{ fontSize: "var(--text-micro)", color: "var(--text-muted)", display: "flex", justifyContent: "space-between" }}>
                     <span>{formatFileSize(att.sizeBytes)}</span>
                     <span>{att.createdAt ? formatRelativeTime(att.createdAt) : "local"}</span>
                   </div>
 
                   {/* Usage Backlinks */}
-                  <div style={{ fontSize: 11, color: isOrphan ? "var(--status-warn)" : "var(--text-secondary)" }}>
+                  <div style={{ fontSize: "var(--text-micro)", color: isOrphan ? "var(--status-warn)" : "var(--text-secondary)" }}>
                     {isOrphan ? (
                       <span>Unused orphan</span>
                     ) : (
@@ -503,7 +595,7 @@ export function AttachmentsView() {
                               border: "none",
                               borderRadius: 5,
                               padding: "1px 6px",
-                              fontSize: 10.5,
+                              fontSize: "var(--text-micro)",
                               cursor: "pointer",
                               maxWidth: 140,
                               overflow: "hidden",
@@ -524,18 +616,19 @@ export function AttachmentsView() {
                   <div
                     style={{
                       display: "flex",
+                      flexWrap: "wrap",
                       justifyContent: "space-between",
                       alignItems: "center",
-                      gap: 4,
+                      gap: 6,
                       paddingTop: 6,
                       marginTop: "auto",
                       borderTop: "1px solid var(--border-subtle)",
                     }}
                   >
-                    <div style={{ display: "flex", gap: 3 }}>
+                    <div style={{ display: "flex", flexWrap: "wrap", gap: 4 }}>
                       <button
                         className="icon-btn"
-                        style={{ height: 26, padding: "0 6px", fontSize: 11 }}
+                        style={{ padding: "0 8px", fontSize: "var(--text-micro)" }}
                         onClick={() => insertIntoActiveNote(att)}
                         title="Insert into active note"
                       >
@@ -543,7 +636,7 @@ export function AttachmentsView() {
                       </button>
                       <button
                         className="icon-btn"
-                        style={{ height: 26, padding: "0 6px", fontSize: 11 }}
+                        style={{ padding: "0 8px", fontSize: "var(--text-micro)" }}
                         onClick={() => addToActiveCanvas(att)}
                         title="Place on active canvas"
                       >
@@ -551,13 +644,13 @@ export function AttachmentsView() {
                       </button>
                       <button
                         className="icon-btn"
-                        style={{ height: 26, padding: "0 6px" }}
+                        style={{ padding: "0 8px" }}
                         onClick={() => {
                           const md =
                             kind === "image"
                               ? `![${att.fileName}](${att.relPath})`
                               : `[${att.fileName}](${att.relPath})`;
-                          void navigator.clipboard.writeText(md);
+                          copyTextWithNativeFallback(md);
                           showToast("Copied Markdown link!");
                         }}
                         title="Copy Markdown link"
@@ -565,23 +658,23 @@ export function AttachmentsView() {
                         <Copy size={12} />
                       </button>
                     </div>
-                    <div style={{ display: "flex", gap: 3 }}>
+                    <div style={{ display: "flex", gap: 4 }}>
                       <button
                         className="icon-btn"
-                        style={{ height: 26, padding: "0 6px" }}
-                        onClick={() => void openAttachmentExternal(att.relPath)}
+                        style={{ padding: "0 8px" }}
+                        onClick={() =>
+                          void openAttachmentExternal(att.relPath).catch((err) =>
+                            showToast(err instanceof Error ? err.message : "Failed to open file")
+                          )
+                        }
                         title="Open file"
                       >
                         <ExternalLink size={12} />
                       </button>
                       <button
                         className="icon-btn"
-                        style={{ height: 26, padding: "0 6px", color: "var(--status-warn)" }}
-                        onClick={() => {
-                          if (confirm(`Delete "${att.fileName}" from workspace?`)) {
-                            void deleteAttachment(att.relPath);
-                          }
-                        }}
+                        style={{ padding: "0 8px", color: "var(--status-warn)" }}
+                        onClick={() => setConfirmDelete(att)}
                         title="Delete file"
                       >
                         <Trash2 size={12} />
@@ -594,6 +687,88 @@ export function AttachmentsView() {
           })}
         </div>
       )}
+
+      {(confirmDelete || confirmCleanOrphans) &&
+        typeof document !== "undefined" &&
+        createPortal(
+          <div
+            className="lw-modal-backdrop"
+            onClick={() => {
+              setConfirmDelete(null);
+              setConfirmCleanOrphans(false);
+            }}
+          >
+            <div
+              className="lw-modal-card"
+              style={{ maxWidth: 420 }}
+              onClick={(e) => e.stopPropagation()}
+            >
+              {confirmDelete ? (
+                <>
+                  {(() => {
+                    const refUsage = usageMap.get(confirmDelete.relPath);
+                    const noteCount = refUsage?.noteRefs.length ?? 0;
+                    const canvasCount = refUsage?.canvasCount ?? 0;
+                    const totalRefs = noteCount + canvasCount;
+                    return (
+                      <>
+                        <div className="lw-modal-title">Delete Attachment?</div>
+                        <p className="lw-modal-copy">
+                          Delete <strong>{confirmDelete.fileName}</strong> from "{activeWs?.name}"?
+                          {totalRefs > 0
+                            ? ` It is still referenced in ${noteCount} note(s) and ${canvasCount} canvas card(s).`
+                            : " This cannot be undone."}
+                        </p>
+                      </>
+                    );
+                  })()}
+                  <div className="lw-modal-actions">
+                    <button
+                      type="button"
+                      className="icon-btn bordered"
+                      onClick={() => setConfirmDelete(null)}
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      className="icon-btn bordered"
+                      style={{ color: "var(--status-warn)", borderColor: "var(--status-warn)" }}
+                      onClick={() => void executeDeleteSingle()}
+                    >
+                      Delete File
+                    </button>
+                  </div>
+                </>
+              ) : (
+                <>
+                  <div className="lw-modal-title">Clean Orphaned Attachments?</div>
+                  <p className="lw-modal-copy">
+                    Delete {orphanList.length} unreferenced attachment(s) from "{activeWs?.name}"? This cannot be undone.
+                  </p>
+                  <div className="lw-modal-actions">
+                    <button
+                      type="button"
+                      className="icon-btn bordered"
+                      onClick={() => setConfirmCleanOrphans(false)}
+                    >
+                      Cancel
+                    </button>
+                    <button
+                      type="button"
+                      className="icon-btn bordered"
+                      style={{ color: "var(--status-warn)", borderColor: "var(--status-warn)" }}
+                      onClick={() => void executeCleanOrphans()}
+                    >
+                      Delete {orphanList.length} File{orphanList.length > 1 ? "s" : ""}
+                    </button>
+                  </div>
+                </>
+              )}
+            </div>
+          </div>,
+          document.body
+        )}
     </div>
   );
 }

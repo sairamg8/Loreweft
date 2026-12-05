@@ -8,12 +8,25 @@ import { idbGetAttachmentBlob } from "./indexedDbStorage";
 import { isDesktopRuntime } from "./nativeVault";
 
 const objectUrlCache = new Map<string, string>();
+const inFlightResolves = new Map<string, Promise<string | null>>();
+const workspaceGenerations = new Map<string, number>();
+const keyGenerations = new Map<string, number>();
+
+function normalizeRelPath(relPath: string): string {
+  return relPath.replace(/^(?:\.\/|\/)+/, "");
+}
 
 function encodeRelPath(relPath: string): string {
-  return relPath
-    .replace(/^\/+/, "")
+  return normalizeRelPath(relPath)
     .split("/")
-    .map((seg) => encodeURIComponent(seg))
+    .filter(Boolean)
+    .map((seg) => {
+      try {
+        return encodeURIComponent(decodeURIComponent(seg));
+      } catch {
+        return encodeURIComponent(seg);
+      }
+    })
     .join("/");
 }
 
@@ -40,18 +53,20 @@ export function resolveAssetUrlSync(
 
   if (isDesktopRuntime() && isLocalDiskWorkspace) {
     const encoded = encodeRelPath(relPath);
+    const wsQuery = `?ws=${encodeURIComponent(workspaceId)}`;
     if (usesHttpCustomProtocolHost()) {
-      return `http://loreweft-asset.localhost/${encoded}`;
+      return `http://loreweft-asset.localhost/${encoded}${wsQuery}`;
     }
-    return `loreweft-asset://localhost/${encoded}`;
+    return `loreweft-asset://localhost/${encoded}${wsQuery}`;
   }
 
-  return objectUrlCache.get(`${workspaceId}::${relPath}`) ?? null;
+  const normPath = normalizeRelPath(relPath);
+  return objectUrlCache.get(`${workspaceId}::${normPath}`) ?? null;
 }
 
 /**
  * Async URL resolution: immediately resolves on Desktop, or loads from IndexedDB and caches
- * an Object URL on Web/Browser-Local workspaces.
+ * an Object URL on Web/PWA/Browser-Local workspaces.
  */
 export async function resolveAssetUrl(
   relPath: string,
@@ -61,13 +76,40 @@ export async function resolveAssetUrl(
   const syncUrl = resolveAssetUrlSync(relPath, workspaceId, isLocalDiskWorkspace);
   if (syncUrl) return syncUrl;
 
-  const cacheKey = `${workspaceId}::${relPath}`;
-  const blob = await idbGetAttachmentBlob(workspaceId, relPath);
-  if (!blob) return null;
+  const normPath = normalizeRelPath(relPath);
+  const cacheKey = `${workspaceId}::${normPath}`;
+  const existingPromise = inFlightResolves.get(cacheKey);
+  if (existingPromise) return existingPromise;
 
-  const url = URL.createObjectURL(blob);
-  objectUrlCache.set(cacheKey, url);
-  return url;
+  const startWsGen = workspaceGenerations.get(workspaceId) ?? 0;
+  const startKeyGen = keyGenerations.get(cacheKey) ?? 0;
+
+  const promise = (async (): Promise<string | null> => {
+    try {
+      const blob = await idbGetAttachmentBlob(workspaceId, normPath);
+      if (!blob) return null;
+
+      // Abort if this workspace or asset key was invalidated while reading from IDB
+      if (
+        (workspaceGenerations.get(workspaceId) ?? 0) !== startWsGen ||
+        (keyGenerations.get(cacheKey) ?? 0) !== startKeyGen
+      ) {
+        return null;
+      }
+
+      const prev = objectUrlCache.get(cacheKey);
+      if (prev) return prev;
+
+      const url = URL.createObjectURL(blob);
+      objectUrlCache.set(cacheKey, url);
+      return url;
+    } finally {
+      inFlightResolves.delete(cacheKey);
+    }
+  })();
+
+  inFlightResolves.set(cacheKey, promise);
+  return promise;
 }
 
 export function registerCachedBlobUrl(
@@ -75,7 +117,8 @@ export function registerCachedBlobUrl(
   relPath: string,
   blob: Blob
 ): string {
-  const key = `${workspaceId}::${relPath}`;
+  const key = `${workspaceId}::${normalizeRelPath(relPath)}`;
+  keyGenerations.set(key, (keyGenerations.get(key) ?? 0) + 1);
   const prev = objectUrlCache.get(key);
   if (prev) URL.revokeObjectURL(prev);
   const url = URL.createObjectURL(blob);
@@ -84,7 +127,9 @@ export function registerCachedBlobUrl(
 }
 
 export function revokeAssetUrl(workspaceId: string, relPath: string): void {
-  const key = `${workspaceId}::${relPath}`;
+  const key = `${workspaceId}::${normalizeRelPath(relPath)}`;
+  keyGenerations.set(key, (keyGenerations.get(key) ?? 0) + 1);
+  inFlightResolves.delete(key);
   const existing = objectUrlCache.get(key);
   if (existing) {
     URL.revokeObjectURL(existing);
@@ -93,7 +138,13 @@ export function revokeAssetUrl(workspaceId: string, relPath: string): void {
 }
 
 export function revokeWorkspaceObjectUrls(workspaceId: string): void {
+  workspaceGenerations.set(workspaceId, (workspaceGenerations.get(workspaceId) ?? 0) + 1);
   const prefix = `${workspaceId}::`;
+  for (const key of Array.from(inFlightResolves.keys())) {
+    if (key.startsWith(prefix)) {
+      inFlightResolves.delete(key);
+    }
+  }
   for (const [key, url] of objectUrlCache.entries()) {
     if (key.startsWith(prefix)) {
       URL.revokeObjectURL(url);

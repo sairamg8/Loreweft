@@ -1,5 +1,5 @@
 import { useEffect, useRef, useState } from "react";
-import { Search } from "lucide-react";
+import { Search, X } from "lucide-react";
 import { THEME_OPTIONS, useVaultStore } from "../store/useVaultStore";
 
 interface CommandPaletteProps {
@@ -14,6 +14,8 @@ export function CommandPalette({ open, onClose, onOpenSync, onOpenSettings }: Co
     workspaces,
     activeWorkspaceId,
     notes,
+    folders,
+    demoDataCleared,
     switchWorkspace,
     setActiveNote,
     setMode,
@@ -60,11 +62,16 @@ export function CommandPalette({ open, onClose, onOpenSync, onOpenSettings }: Co
       })
       .filter((x): x is NonNullable<typeof x> => x !== null),
     ...[
-      { id: "cmd-daily", label: "Open Today's Daily Note", sub: "Command · ⌘D (auto carry-forward)", run: () => openDailyNote() },
+      { id: "cmd-daily", label: "Open Today's Daily Note", sub: "Command · Auto carry-forward", run: () => openDailyNote() },
       { id: "cmd-tomorrow", label: "Plan Tomorrow's Daily Note", sub: "Command · Schedule ahead", run: () => openTomorrowNote() },
-      { id: "cmd-new", label: "Create New Note", sub: "Command", run: () => createNote("Projects", "Untitled Note") },
+      { id: "cmd-new", label: "Create New Note", sub: "Command", run: () => createNote(folders.includes("Inbox") ? "Inbox" : folders[0] || "Inbox", "Untitled Note") },
       { id: "cmd-files", label: "Open Files & Attachment Manager", sub: "View · Upload / Orphans", run: () => setMode("attachments") },
-      { id: "cmd-settings", label: "Open Global Settings (Delete Demo Data)", sub: "Settings · ⌘,", run: () => onOpenSettings() },
+      {
+        id: "cmd-settings",
+        label: demoDataCleared ? "Open Global Settings" : "Open Global Settings (Delete Demo Data)",
+        sub: "Settings",
+        run: () => onOpenSettings(),
+      },
       { id: "cmd-sync", label: "Google Drive E2EE Sync & Backups", sub: "Sync Settings", run: () => onOpenSync() },
       { id: "cmd-canvas", label: "Switch to Infinite Canvas", sub: "View", run: () => setMode("canvas") },
       { id: "cmd-col", label: "Switch to Collections (Table / Kanban)", sub: "View", run: () => setMode("collections") },
@@ -127,16 +134,23 @@ export function CommandPalette({ open, onClose, onOpenSync, onOpenSettings }: Co
         display: "flex",
         alignItems: "flex-start",
         justifyContent: "center",
-        paddingTop: 84,
-        paddingLeft: 16,
-        paddingRight: 16,
+        paddingTop: "min(84px, 6dvh)",
+        paddingLeft: 12,
+        paddingRight: 12,
+        paddingBottom: 12,
       }}
     >
       <div
+        role="dialog"
+        aria-modal="true"
+        aria-label="Command Palette"
         onClick={(e) => e.stopPropagation()}
         style={{
           width: "100%",
           maxWidth: 540,
+          maxHeight: "calc(100dvh - 24px)",
+          display: "flex",
+          flexDirection: "column",
           borderRadius: 14,
           border: "1px solid var(--border-subtle)",
           background: "var(--bg-elevated)",
@@ -148,34 +162,38 @@ export function CommandPalette({ open, onClose, onOpenSync, onOpenSettings }: Co
           style={{
             display: "flex",
             alignItems: "center",
-            gap: 10,
-            padding: "11px 14px",
+            gap: 8,
+            padding: "8px 12px",
             borderBottom: "1px solid var(--border-subtle)",
           }}
         >
-          <Search size={15} style={{ color: "var(--text-muted)" }} />
+          <Search size={16} style={{ color: "var(--text-muted)", flexShrink: 0 }} />
           <input
             ref={inputRef}
             value={query}
             onChange={(e) => setQuery(e.target.value)}
             onKeyDown={onInputKeyDown}
-            placeholder="Search note titles, body text, tags, themes, or commands..."
+            placeholder="Search notes, tags, themes, or commands..."
             style={{
               flex: 1,
+              minWidth: 0,
               border: "none",
               background: "transparent",
-              fontSize: 14,
+              fontSize: "var(--text-secondary)",
               outline: "none",
             }}
           />
-          <kbd style={{ fontSize: 10, padding: "2px 6px", borderRadius: 5, border: "1px solid var(--border-subtle)", color: "var(--text-muted)" }}>
+          <kbd className="only-desktop" style={{ fontSize: "var(--text-micro)", padding: "2px 6px", borderRadius: 5, border: "1px solid var(--border-subtle)", color: "var(--text-muted)" }}>
             ESC
           </kbd>
+          <button className="icon-btn only-mobile" onClick={onClose} aria-label="Close Search">
+            <X size={20} />
+          </button>
         </div>
 
-        <div ref={listRef} style={{ maxHeight: 320, overflowY: "auto", padding: 6, display: "grid", gap: 2 }}>
+        <div ref={listRef} style={{ flex: 1, minHeight: 0, maxHeight: "min(340px, 55dvh)", overflowY: "auto", padding: 6, display: "grid", gap: 2 }}>
           {items.length === 0 ? (
-            <div style={{ padding: "14px 12px", fontSize: 12.5, color: "var(--text-muted)" }}>
+            <div style={{ padding: "14px 12px", fontSize: "var(--text-secondary)", color: "var(--text-muted)" }}>
               No results for “{query}”
             </div>
           ) : (
@@ -193,17 +211,40 @@ export function CommandPalette({ open, onClose, onOpenSync, onOpenSettings }: Co
                   justifyContent: "space-between",
                   alignItems: "center",
                   gap: 12,
+                  minHeight: 44,
                   padding: "9px 12px",
                   borderRadius: 8,
                   border: "none",
                   background: idx === selectedIndex ? "var(--bg-surface-hover)" : "transparent",
                   cursor: "pointer",
                   textAlign: "left",
-                  fontSize: 13,
+                  fontSize: "var(--text-secondary)",
+                  minWidth: 0,
                 }}
               >
-                <span style={{ fontWeight: 500, whiteSpace: "nowrap" }}>{item.label}</span>
-                <span style={{ fontSize: 11, color: "var(--text-muted)", overflow: "hidden", textOverflow: "ellipsis", whiteSpace: "nowrap" }}>
+                <span
+                  style={{
+                    fontWeight: 500,
+                    flex: 1,
+                    minWidth: 0,
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    whiteSpace: "nowrap",
+                  }}
+                >
+                  {item.label}
+                </span>
+                <span
+                  style={{
+                    fontSize: "var(--text-micro)",
+                    color: "var(--text-muted)",
+                    overflow: "hidden",
+                    textOverflow: "ellipsis",
+                    whiteSpace: "nowrap",
+                    maxWidth: "42%",
+                    flexShrink: 0,
+                  }}
+                >
                   {item.sub}
                 </span>
               </button>

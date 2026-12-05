@@ -63,33 +63,69 @@ impl Vault {
                 _ => {}
             }
         }
+        let canon_root = fs::canonicalize(&self.root).map_err(|e| {
+            VaultError::InvalidPath(format!("Unable to resolve vault root: {}", e))
+        })?;
         let joined = self.root.join(rel_path);
-        if joined.exists() {
-            if let (Ok(canon_root), Ok(canon_target)) =
-                (fs::canonicalize(&self.root), fs::canonicalize(&joined))
-            {
-                if !canon_target.starts_with(&canon_root) {
+
+        // Reject any symlink along existing components inside the vault
+        let mut cursor = self.root.clone();
+        for comp in rel_path.components() {
+            if let Component::Normal(seg) = comp {
+                cursor.push(seg);
+                if let Ok(meta) = fs::symlink_metadata(&cursor) {
+                    if meta.file_type().is_symlink() {
+                        return Err(VaultError::InvalidPath(format!(
+                            "Symlink escape rejected: {:?}",
+                            rel_path
+                        )));
+                    }
+                }
+            }
+        }
+
+        // Canonicalize the nearest existing ancestor (fail closed on error)
+        let mut check = joined.as_path();
+        while !check.exists() {
+            match check.parent() {
+                Some(p) => check = p,
+                None => {
                     return Err(VaultError::InvalidPath(format!(
-                        "Symlink escape rejected: {:?}",
+                        "Invalid path outside vault root: {:?}",
                         rel_path
                     )));
                 }
             }
         }
+        let canon_ancestor = fs::canonicalize(check).map_err(|_| {
+            VaultError::InvalidPath(format!("Unable to verify path safety: {:?}", rel_path))
+        })?;
+        if !canon_ancestor.starts_with(&canon_root) {
+            return Err(VaultError::InvalidPath(format!(
+                "Symlink escape rejected: {:?}",
+                rel_path
+            )));
+        }
         Ok(joined)
     }
 
-    /// Recursively lists all `.md` note paths relative to the vault root (skipping hidden dirs).
+    /// Recursively lists all `.md` note paths relative to the vault root (skipping hidden dirs & symlinks).
     pub fn list_markdown_files(&self) -> Result<Vec<PathBuf>, VaultError> {
         let mut results = Vec::new();
-        self.walk_dir(&self.root, &mut results)?;
+        self.walk_dir(&self.root, 0, &mut results)?;
         results.sort();
         Ok(results)
     }
 
-    fn walk_dir(&self, dir: &Path, acc: &mut Vec<PathBuf>) -> Result<(), VaultError> {
+    fn walk_dir(&self, dir: &Path, depth: usize, acc: &mut Vec<PathBuf>) -> Result<(), VaultError> {
+        if depth >= 32 {
+            return Ok(());
+        }
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
+            if entry.file_type().map(|t| t.is_symlink()).unwrap_or(true) {
+                continue;
+            }
             let path = entry.path();
             if let Some(name) = path.file_name().and_then(|n| n.to_str()) {
                 if name.starts_with('.') {
@@ -97,7 +133,7 @@ impl Vault {
                 }
             }
             if path.is_dir() {
-                self.walk_dir(&path, acc)?;
+                self.walk_dir(&path, depth + 1, acc)?;
             } else if path.extension().and_then(|e| e.to_str()) == Some("md") {
                 if let Ok(rel) = path.strip_prefix(&self.root) {
                     acc.push(rel.to_path_buf());
@@ -193,6 +229,9 @@ impl Vault {
         }
         for entry in fs::read_dir(dir)? {
             let entry = entry?;
+            if entry.file_type().map(|t| t.is_symlink()).unwrap_or(true) {
+                continue;
+            }
             let path = entry.path();
             if !path.is_dir() {
                 continue;
@@ -309,6 +348,14 @@ impl Vault {
             if let Some(cur) = current_rel {
                 if cur == candidate.as_path() {
                     return Ok(candidate);
+                }
+                if let (Ok(canon_cur), Ok(canon_cand)) = (
+                    fs::canonicalize(self.root.join(cur)),
+                    fs::canonicalize(&full),
+                ) {
+                    if canon_cur == canon_cand {
+                        return Ok(candidate);
+                    }
                 }
             }
         }
